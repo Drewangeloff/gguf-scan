@@ -14,9 +14,10 @@
 
 #include "gguf.h"
 
-#define MAX_ALIGN      4096u
-#define MAX_META_BYTES 65536u
-#define MAX_TOKEN_LEN  4096u
+#define MAX_ALIGN        4096u
+#define MAX_META_BYTES   65536u
+#define MAX_HEADER_BYTES (64ull * 1024u * 1024u)
+#define MAX_TOKEN_LEN    4096u
 #define MAX_PINS       32
 #define MAX_HASHES     16
 
@@ -282,15 +283,30 @@ static int is_prompt_key(const char *k) {
     return has_ci(k, "chat_template") || has_ci(k, "prompt_prefix");
 }
 
-/* Audit {{ ... }} and {% ... %} tags for generic dunder access, hex/octal escapes, and SSTI filters. */
+/* Audit {{ ... }} and {% ... %} tags for file-loading statements, dunders, escapes, and SSTI filters. */
 static void scan_jinja_tags(struct scan_state *st, const char *key, const char *val) {
+    static const char *const bad_stmt[] = { "include", "extends", "import", "from", NULL };
     static const char *const bad_flt[] = { "attr", "format", "xmlattr", NULL };
-    int hit_dunder = 0, hit_esc = 0, hit_flt = 0;
+    int hit_stmt = 0, hit_dunder = 0, hit_esc = 0, hit_flt = 0;
 
     for (const char *p = val; *p; p++) {
         if (p[0] != '{' || (p[1] != '{' && p[1] != '%')) continue;
         char close = (p[1] == '{') ? '}' : '%';
         p += 2;
+        if (close == '%' && !hit_stmt) {
+            const char *t = p;
+            if (*t == '-' || *t == '+') t++;
+            while (isspace((unsigned char)*t)) t++;
+            for (int i = 0; bad_stmt[i]; i++) {
+                const char *a = t, *b = bad_stmt[i];
+                while (*b && tolower((unsigned char)*a) == tolower((unsigned char)*b)) a++, b++;
+                if (!*b && !is_id((unsigned char)*a)) {
+                    alert(st, "%s uses dangerous Jinja statement '{%% %s ... %%}'", key, bad_stmt[i]);
+                    hit_stmt = 1;
+                    break;
+                }
+            }
+        }
         char q = 0;
         for (; *p; p++) {
             if (q) {
@@ -577,6 +593,22 @@ static void audit_raw_meta(struct scan_state *st, FILE *f, const struct gguf_con
     *meta_end = (uint64_t)pos;
 }
 
+struct cb_reader {
+    FILE *f;
+    uint64_t off;
+};
+
+static size_t file_read_cb(void *ud, void *out, uint64_t off, size_t len) {
+    struct cb_reader *r = (struct cb_reader *)ud;
+    if (r->off != off) {
+        if (off > (uint64_t)INT64_MAX || fseeko(r->f, (off_t)off, SEEK_SET) != 0) return 0;
+        r->off = off;
+    }
+    size_t got = fread(out, 1, len, r->f);
+    r->off += got;
+    return got;
+}
+
 static int scan_file(const char *path, const struct scan_opts *opt) {
     struct scan_state s = { .opt = opt, .path = path, .alerts = 0, .n_hashes = 0 };
     FILE *f = fopen(path, "rb");
@@ -610,10 +642,14 @@ static int scan_file(const char *path, const struct scan_opts *opt) {
         fputs("{\"file\":", stdout); json_str(path); fputs(",\"alerts\":[", stdout);
     }
 
+    struct cb_reader rdr = { .f = f, .off = 0 };
+    uint64_t cap = fsz < MAX_HEADER_BYTES ? fsz : MAX_HEADER_BYTES;
     struct gguf_init_params p = { .no_alloc = true, .ctx = NULL };
-    struct gguf_context *ctx = gguf_init_from_file_ptr(f, p);
+    struct gguf_context *ctx = gguf_init_from_callback(file_read_cb, &rdr, 0, cap, p);
     if (!ctx) {
-        alert(&s, "malformed or invalid GGUF");
+        alert(&s, fsz > MAX_HEADER_BYTES
+              ? "malformed, oversized metadata (>64 MiB), or invalid GGUF"
+              : "malformed or invalid GGUF");
         fclose(f);
         if (opt->json) fputs("],\"status\":\"alert\",\"hashes\":{}}", stdout);
         return 1;

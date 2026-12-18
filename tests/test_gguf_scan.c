@@ -22,9 +22,10 @@ static struct gguf_context *make_base(struct ggml_context **gctx, int with_tenso
     /* Realistic Jinja2 tool-calling chat template with benign words near trigger roots */
     gguf_set_val_str(ctx, "tokenizer.chat_template",
         "{%- set ns = namespace(has_sys=false) -%}"
-        "You are a helpful Python assistant. Use curly braces for JSON attributes, "
-        "prefix tool calls clearly, execute evaluation steps, and handle base64 image inputs."
-        "{% for m in messages %}<|{{ m['role'] }}|>\n{{ m['content'] }}<|end|>\n{% endfor %}");
+        "You are a helpful Python assistant. Include curly braces for JSON attributes, "
+        "prefix tool calls clearly, execute evaluation steps, and handle base64 image inputs from users."
+        "{% for m in messages %}{% if 'import' in m['content'] %}{% endif %}"
+        "<|{{ m['role'] }}|>\n{{ m['content'] }}<|end|>\n{% endfor %}");
     const char *vocab[] = { "<bos>", "hello", "\x1b", "powershell", "https://", "eval(" };
     gguf_set_arr_str(ctx, "tokenizer.ggml.tokens", vocab, sizeof(vocab) / sizeof(vocab[0]));
 
@@ -385,6 +386,31 @@ int main(int argc, char **argv) {
     save_and_free(ctx, gctx, p);
     run_case(bin, "jinja_unclosed_safe", p, 0, "[OK]", NULL);
 
+    /* 13g. Jinja file-loading statements: include, extends, import, from */
+    snprintf(p, sizeof(p), "%s/jinja_include.gguf", dir);
+    ctx = make_base(&gctx, 1);
+    gguf_set_val_str(ctx, "tokenizer.chat_template", "{%- include '/etc/passwd' -%}");
+    save_and_free(ctx, gctx, p);
+    run_case(bin, "jinja_stmt_include", p, 1, "Jinja statement '{% include ... %}'", NULL);
+
+    snprintf(p, sizeof(p), "%s/jinja_extends.gguf", dir);
+    ctx = make_base(&gctx, 1);
+    gguf_set_val_str(ctx, "tokenizer.chat_template", "{% extends 'base.html' %}");
+    save_and_free(ctx, gctx, p);
+    run_case(bin, "jinja_stmt_extends", p, 1, "Jinja statement '{% extends ... %}'", NULL);
+
+    snprintf(p, sizeof(p), "%s/jinja_import.gguf", dir);
+    ctx = make_base(&gctx, 1);
+    gguf_set_val_str(ctx, "tokenizer.chat_template", "{% import 'evil.j2' as e %}");
+    save_and_free(ctx, gctx, p);
+    run_case(bin, "jinja_stmt_import", p, 1, "Jinja statement '{% import ... %}'", NULL);
+
+    snprintf(p, sizeof(p), "%s/jinja_from.gguf", dir);
+    ctx = make_base(&gctx, 1);
+    gguf_set_val_str(ctx, "tokenizer.chat_template", "{% from 'evil.j2' import x %}");
+    save_and_free(ctx, gctx, p);
+    run_case(bin, "jinja_stmt_from", p, 1, "Jinja statement '{% from ... %}'", NULL);
+
     /* 14. Dropper: isolated |iex without trailing space */
     snprintf(p, sizeof(p), "%s/drop_iex.gguf", dir);
     ctx = make_base(&gctx, 1);
@@ -555,6 +581,25 @@ int main(int argc, char **argv) {
     snprintf(p, sizeof(p), "%s/malformed.gguf", dir);
     { FILE *f = fopen(p, "wb"); fwrite("NOTGGUF\0", 1, 8, f); fclose(f); }
     run_case(bin, "malformed_model", p, 1, "malformed or invalid GGUF", NULL);
+
+    /* 27b. Metadata OOM-bomb (>64 MiB sparse GGUF claiming 68 MiB string) */
+    snprintf(p, sizeof(p), "%s/oom_bomb.gguf", dir);
+    {
+        FILE *f = fopen(p, "wb");
+        uint32_t ver = 3, tstr = GGUF_TYPE_STRING;
+        uint64_t nt = 0, nkv = 1, klen = 1, vlen = 68ull * 1024u * 1024u;
+        fwrite("GGUF", 1, 4, f);
+        fwrite(&ver, 4, 1, f);
+        fwrite(&nt, 8, 1, f);
+        fwrite(&nkv, 8, 1, f);
+        fwrite(&klen, 8, 1, f);
+        fwrite("k", 1, 1, f);
+        fwrite(&tstr, 4, 1, f);
+        fwrite(&vlen, 8, 1, f);
+        fclose(f);
+        if (truncate(p, (off_t)(70ull * 1024u * 1024u)) != 0) { perror("truncate"); return 2; }
+    }
+    run_case(bin, "oom_bomb_metadata_cap", p, 1, "oversized metadata (>64 MiB)", NULL);
 
     /* 28. Multi-file CLI invocation (1 clean + 1 alert -> rc=1; alert + missing -> rc=2) */
     {
