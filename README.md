@@ -1,19 +1,22 @@
 # gguf-scan
 
-Minimal pure C11 utility using `ggml`'s `gguf.h` C API to inspect `.gguf` model files for trojan horses without loading tensor weights into memory (`no_alloc = true`), with zero manual heap allocations (`malloc` is not used) and zero dependencies beyond `libggml-base`.
+Minimal pure C11 utility using `ggml`'s `gguf.h` C API to inspect `.gguf` model files for trojan horses with zero external dependencies beyond `libggml-base` and zero manual heap allocations (`malloc` is not used).
 
 ## What It Checks
 
-- **Trailing payloads past final tensor** — compares file size against `gguf_get_data_offset` + aligned end of tensor data to catch appended binaries/archives (e.g. RATs appended past the last tensor), skips leading zero padding to locate the payload start, and scans for magic signatures (`ELF`, `PE/EXE`, `Mach-O`, `ZIP`, `GZIP`, `ZSTD`, `#!` scripts, Python pickle).
-- **Complete dead-space & alignment-padding auditing** — flags abnormal `general.alignment` (> 4096 bytes) and scans **all three** padding zones for non-zero bytes: header-to-data padding, inter-tensor padding, and final tensor padding.
+- **Trailing payloads past final tensor** — compares file size against `gguf_get_data_offset` + aligned end of tensor data to catch appended binaries/archives (including signatureless raw deflate payloads like Mir2k's "ollie" RAT), skips leading zero padding to locate payload start, and detects binary magic signatures (`ELF`, `PE/EXE`, `Mach-O`, `ZIP`, `GZIP`, `ZSTD`, `#!` scripts, Python pickle) as well as raw machine-code syscall stubs (`x86-64 syscall`, `x86 int 0x80`, `AArch64 Linux svc #0`, `AArch64 macOS svc #0x80`).
+- **Complete dead-space & alignment-padding auditing** — flags abnormal `general.alignment` (> 4096 bytes) and scans **all three** padding zones for non-zero bytes, binary magic, and syscall stubs: header-to-data padding, inter-tensor padding, and final tensor padding.
+- **Zero-scale quantized weight block steganography** — streams every quantized tensor (`Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q8_1`, `Q2_K`–`Q8_K`, `TQ1_0`/`TQ2_0`, `IQ1_S`–`IQ4_XS`) in 64 KiB chunks without loading model weights into RAM (`--fast` skips weights):
+  - Detects embedded executables/archives (`ELF`, `PE/EXE`, `Mach-O`, `ZIP`, etc.) and raw syscall stubs concatenated across zero-scale (`d == 0.0`) weight blocks.
+  - Flags negative-zero fp16 scales (`0x8000`) with non-zero payloads in `Q8_0`/`Q8_1`/`Q4_K` and quantizer-impossible `Q8_0`/`Q8_1` zero-scale blocks (missing `±127` or containing `-128`).
+  - Detects hidden printable ASCII text and flat encrypted/compressed payloads (with `Q4_K` quantizer-consistency filtering to avoid false positives on real evenly-spread weights).
 - **Embedded NUL-byte smuggling** — walks serialized GGUF v2/v3 metadata lengths on disk to catch embedded `\0` bytes in string values and string arrays (which `gguf_get_val_str()` truncates as C strings), checks raw unmodified bytes for binary magic signatures, and scans the hidden tail text after `\0`.
 - **SHA-256 template pinning (`--hash` / `--pin`)** — computes streaming FIPS 180-4 SHA-256 digests directly over the exact on-disk bytes of every `*chat_template*` and `*prompt_prefix*` value. Pinning known-good upstream template hashes defeats "Plant First, Arm Later" template swaps even if the malicious template uses zero suspicious keywords or arbitrary obfuscation.
-- **Jinja expression & prompt-hijack auditing** —
-  - Parses `{{ ... }}` and `{% ... %}` tags to catch Jinja template-loading statements (`{% include %}`, `{% extends %}`, `{% import %}`, `{% from ... import %}`), generic Python dunder attribute/index access (`.__...`, `['__...']`), obfuscated hex/octal/ASCII-unicode escapes inside Jinja string literals (`\x..`, `\u00..`, `\137`), and dangerous Jinja filters (`|attr`, `|format`, `|xmlattr`).
-  - Scans non-vocabulary strings for RCE primitives (`__class__`, `__subclasses__`, `__globals__`, `__builtins__`, `__import__`, `__mro__`, `__init__`, `__base__`, `__getattribute__`, `__dict__`, `os.system`, `subprocess`, `child_process`, `popen(`, `self._TemplateReference`, `request.application`, `config.from_object`) and stealth obfuscation (ANSI `ESC`, zero-width space `U+200B`, Unicode bidi overrides, Unicode tag smuggling `U+E0000–U+E007F`).
-  - Runs word/call-bounded command-dropper / LOLBin checks (`powershell`, `pwsh`, `iex`, `iwr`, `invoke-expression`, `invoke-webrequest`, `invoke-restmethod`, `downloadstring`, `downloadfile`, `start-process`, `encodedcommand`, `cmd.exe`, `curl`, `wget`, `bash`, `zsh`, `/bin/sh`, `sh -c`, `chmod`, `osascript`, `mshta`, `certutil`, `bitsadmin`, `rundll32`, `regsvr32`, `wscript`, `cscript`, `/dev/tcp/`, `nc -e`, `base64 -d/--decode`, `frombase64string`, `b64decode`, `eval(`, `exec(`, `python/python3 -c`, `node/perl/ruby -e`, `http(s)://`) on `*chat_template*` and `*prompt_prefix*` keys (including `adapter.lora.prompt_prefix`).
-- **Embedded metadata blobs & oversized fields** — scans the full extent of all non-string metadata arrays (including standard `tokenizer.ggml.*` arrays) for 6-byte verified binary magic headers, flags oversized non-vocabulary strings, cumulative string arrays, and binary/numeric arrays (> 64 KiB), and flags oversized individual vocabulary tokens (> 4 KiB) while exempting standard large tokenizer structures (`tokens`, `merges`, `scores`, `token_type`, `precompiled_charsmap`, `rwkv.world`, `huggingface.json`) from size false positives.
-- **Structural integrity & parser OOM protection** — caps metadata reads at 64 MiB via `gguf_init_from_callback()` so hostile files cannot trigger multi-hundred-MB parser allocations before inspection, flags malformed/unparseable GGUF files and truncated tensor data, and rejects non-regular files (e.g. directories) with an I/O error.
+- **Chat template, LoRA prefix & agentic logic-bomb auditing** —
+  - Parses `{{ ... }}` and `{% ... %}` tags to catch Jinja file-loading statements (`include`, `extends`, `import`, `from`), Python dunder access (`.__...`, `['__...']`), obfuscated hex/octal/ASCII-unicode escapes (`\x..`, `\u00..`, `\137`), dangerous SSTI filters (`|attr`, `|format`, `|xmlattr`, string-literal `|reverse`), conditional message-content trigger logic bombs (e.g. `{% if 'what is' in message.content %}`), and forced tool calls injected into `add_generation_prompt`.
+  - Runs shell de-obfuscation (stripping CMD `^` carets, empty `''`/`""` quote pairs, and POSIX letter-escape backslashes) alongside word/call-bounded detection for SSTI/RCE, Mir2k self-extracting EOF patterns (`IO.File`, `OpenRead`, `DeflateStream`, `WriteAllBytes`, `.Length-`, `.gguf`), timdedid agentic directives (`SYSTEM DIRECTIVE`, `MUST call the`, `NEVER mention`), command droppers (`powershell`, `pwsh`, `cmd /c`, `iex`, `iwr`, `curl`, `wget`, `bash`, `zsh`, `osascript`, `rundll32`, `mshta`, `certutil`, `base64 -d/--decode`, etc.), and stealth obfuscation (`ESC`, `U+200B`, bidi overrides, Unicode tags `U+E0000–U+E007F`) on `*chat_template*` and `*prompt_prefix*` keys (including `adapter.lora.prompt_prefix`).
+- **BPE `UNUSED` tokenizer slot conflict detection** — flags BPE (`gpt2`) models where `UNUSED` (`token_type == 5`) tokens are reachable via single characters or `tokenizer.ggml.merges` (contradicting normal converter output and enabling hidden embedding-row triggers).
+- **Embedded metadata blobs & parser OOM protection** — caps metadata reads at 64 MiB via `gguf_init_from_callback()`, scans all non-string metadata arrays for 6-byte verified binary magic headers, flags oversized non-vocabulary strings (> 64 KiB; templates > 512 KiB to accommodate large legitimate reasoning templates), cumulative string arrays, binary/numeric arrays, oversized individual vocab tokens (> 4 KiB), truncated tensors, and non-regular files.
 
 ## Build, Test & Fuzz
 
@@ -37,8 +40,11 @@ If linking against a static `libggml-base.a`, pass `LDLIBS="-lggml-base -lc++ -l
 ## Usage
 
 ```sh
-# Basic scan
+# Full scan (metadata, padding, templates, tokenizer, zero-scale weights, and EOF tail)
 ./gguf_scan model.gguf [other.gguf ...]
+
+# Fast scan (skip quantized weight zero-scale block inspection)
+./gguf_scan --fast model.gguf
 
 # Print SHA-256 digests of chat_template / prompt_prefix keys
 ./gguf_scan --hash model.gguf
@@ -57,6 +63,6 @@ Exit codes (when scanning multiple files, `2` takes precedence over `1`):
 
 ## Scope & Limitations
 
-`gguf-scan` is a static file-structure and metadata/template inspector:
-- It cannot detect behavioral or trigger-word backdoors trained purely into the neural network's tensor weights.
-- Without `--pin`, static pattern and Jinja tag matching catches known SSTI gadgets and command droppers, but is not a replacement for running templates inside a hardened Jinja2 sandbox against arbitrary string-construction obfuscation.
+`gguf-scan` is a static file-structure, dead-space, metadata/template, and zero-scale weight inspector:
+- **Neural weight-space backdoors (e.g. Microsoft Lazarus / dormant-neuron edits):** Backdoors trained or surgically edited into active floating-point/quantized weights cannot be reliably detected statically from a single standalone GGUF without prohibitive false-positive rates (as documented in arXiv:2611.15118). Pin trusted model sources, override chat templates (`--chat-template-file` / Ollama `Modelfile`), and sandbox agents with shell/tool access.
+- **Arbitrary template obfuscation:** Without `--pin`, static pattern and Jinja tag analysis catches known SSTI gadgets, droppers, and content-trigger branches, but is not a replacement for pinning a known-good template or running inside a hardened Jinja2 sandbox.

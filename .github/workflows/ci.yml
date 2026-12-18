@@ -56,7 +56,7 @@ jobs:
           done
           ar rcs build/lib/libggml-base.a build/*.o
 
-      - name: Release build, 50 tests, and mutation fuzzer
+      - name: Release build, test suite, and mutation fuzzer
         run: |
           GGML_PREFIX="$PWD/_ggml/ggml-1.3.0/build"
           make CC=${{ matrix.cc }} GGML_PREFIX="$GGML_PREFIX" LDLIBS="-lggml-base ${{ matrix.cxxlib }} -lm -lpthread" test

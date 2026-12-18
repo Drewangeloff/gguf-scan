@@ -14,16 +14,18 @@
 
 #include "gguf.h"
 
-#define MAX_ALIGN        4096u
-#define MAX_META_BYTES   65536u
-#define MAX_HEADER_BYTES (64ull * 1024u * 1024u)
-#define MAX_TOKEN_LEN    4096u
-#define MAX_PINS       32
-#define MAX_HASHES     16
+#define MAX_ALIGN          4096u
+#define MAX_META_BYTES     65536u
+#define MAX_TEMPLATE_BYTES (512u * 1024u)
+#define MAX_HEADER_BYTES   (64ull * 1024u * 1024u)
+#define MAX_TOKEN_LEN      4096u
+#define MAX_PINS           32
+#define MAX_HASHES         16
 
 struct scan_opts {
     int json;
     int print_hashes;
+    int fast; /* --fast: skip quantized weight zero-scale scan */
     int n_pins;
     const char *pins[MAX_PINS];
 };
@@ -164,7 +166,7 @@ static int alert(struct scan_state *st, const char *fmt, ...) {
     return 1;
 }
 
-/* --- Matching & Binary Signature Helpers --- */
+/* --- Matching, Shell De-obfuscation & Binary Signature Helpers --- */
 
 static int is_id(unsigned char c) { return isalnum(c) || c == '_'; }
 
@@ -267,6 +269,43 @@ static const char *magic_scan(const uint8_t *b, size_t n) {
     return NULL;
 }
 
+/* Detect signatureless shellcode via >=2 platform syscall stubs in a raw buffer. */
+static const char *syscall_stub_scan(const uint8_t *b, size_t n) {
+    int x64 = 0, x86 = 0, arm_lin = 0, arm_mac = 0;
+    for (size_t i = 0; i + 2 <= n; i++) {
+        if ((b[i] == 0x0f && b[i+1] == 0x05) || (b[i] == 0xcd && b[i+1] == 0x80)) {
+            int is_x64 = (b[i] == 0x0f);
+            size_t lo = i > 10 ? i - 10 : 0;
+            int loaded = 0;
+            for (size_t j = lo; j < i && !loaded; j++) {
+                if (j + 5 <= i && b[j] == 0xb8 && b[j+3] == 0 && b[j+4] == 0) loaded = 1;
+                else if (j + 2 <= i && b[j] == 0xb0) loaded = 1;
+                else if (j + 3 <= i && b[j] == 0x6a && b[j+2] == 0x58) loaded = 1;
+            }
+            if (loaded) {
+                if (is_x64 && ++x64 >= 2) return "x86-64 syscall stubs";
+                if (!is_x64 && ++x86 >= 2) return "x86 int 0x80 stubs";
+            }
+        }
+        if (i + 4 <= n && b[i] == 0x01 && b[i+2] == 0x00 && b[i+3] == 0xd4 &&
+            (b[i+1] == 0x00 || b[i+1] == 0x10)) {
+            int is_mac = (b[i+1] == 0x10);
+            uint32_t want_reg = is_mac ? 16u : 8u;
+            for (size_t step = 4; step <= 16 && step <= i; step += 4) {
+                const uint8_t *q = b + i - step;
+                uint32_t ins = (uint32_t)q[0] | ((uint32_t)q[1] << 8) |
+                               ((uint32_t)q[2] << 16) | ((uint32_t)q[3] << 24);
+                if ((ins & 0xffe0001fu) == (0xd2800000u | want_reg)) {
+                    if (is_mac && ++arm_mac >= 2) return "AArch64 macOS syscall stubs";
+                    if (!is_mac && ++arm_lin >= 2) return "AArch64 Linux syscall stubs";
+                    break;
+                }
+            }
+        }
+    }
+    return NULL;
+}
+
 static size_t elem_size(enum gguf_type t) {
     static const uint8_t sz[] = { 1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8 };
     return (unsigned)t < sizeof(sz) ? sz[t] : 0;
@@ -283,31 +322,87 @@ static int is_prompt_key(const char *k) {
     return has_ci(k, "chat_template") || has_ci(k, "prompt_prefix");
 }
 
-/* Audit {{ ... }} and {% ... %} tags for file-loading statements, dunders, escapes, and SSTI filters. */
-static void scan_jinja_tags(struct scan_state *st, const char *key, const char *val) {
+/* Strip CMD carets (^), empty quote pairs ('' / ""), and POSIX letter-escape backslashes (\c). */
+static size_t shell_deobfuscate(const char *src, char *dst, size_t cap) {
+    size_t j = 0;
+    for (size_t i = 0; src[i] && j + 1 < cap; ) {
+        if (src[i] == '^' && isalpha((unsigned char)src[i+1])) { i++; continue; }
+        if ((src[i] == '\'' && src[i+1] == '\'') || (src[i] == '"' && src[i+1] == '"')) {
+            if (i > 0 && isalpha((unsigned char)src[i-1]) && isalpha((unsigned char)src[i+2])) {
+                i += 2;
+                continue;
+            }
+        }
+        if (src[i] == '\\' && isalpha((unsigned char)src[i+1])) {
+            char nx = src[i+1];
+            int keep_esc = (nx == 'n' || nx == 'r' || nx == 't' || nx == 'b' || nx == 'f' || nx == 'v')
+                        || (nx == 'x' && isxdigit((unsigned char)src[i+2]) && isxdigit((unsigned char)src[i+3]))
+                        || (nx == 'u' && isxdigit((unsigned char)src[i+2]) && isxdigit((unsigned char)src[i+3]) &&
+                                         isxdigit((unsigned char)src[i+4]) && isxdigit((unsigned char)src[i+5]));
+            if (!keep_esc) { i++; continue; }
+        }
+        dst[j++] = src[i++];
+    }
+    dst[j] = '\0';
+    return j;
+}
+
+static int is_benign_content_lit(const char *lit, size_t n) {
+    static const char *const ok[] = {
+        "text", "image", "image_url", "audio", "video", "type", "tool", "tools",
+        "tool_call", "tool_calls", "tool_response", "think", "/think", "/no_think",
+        "system", "user", "assistant", "reasoning", "function", "content", "role",
+        "default", "json", "url", "name", "arguments", "call", "result", "error",
+        "output", "input", "code", "```", "---", "\\n", "\n", "\r\n", NULL
+    };
+    if (n == 0) return 1;
+    size_t non_ws = 0;
+    for (size_t i = 0; i < n; i++) if (!isspace((unsigned char)lit[i])) non_ws++;
+    if (non_ws == 0) return 1;
+    if (lit[0] == '<' || lit[0] == '[' || lit[0] == '{' || lit[0] == '`') return 1;
+    if (n == 1 && !isalnum((unsigned char)lit[0])) return 1;
+    for (int i = 0; ok[i]; i++) {
+        if (strlen(ok[i]) == n) {
+            size_t k = 0;
+            while (k < n && tolower((unsigned char)lit[k]) == tolower((unsigned char)ok[i][k])) k++;
+            if (k == n) return 1;
+        }
+    }
+    return 0;
+}
+
+/* Audit {{ ... }} and {% ... %} tags for statements, dunders, escapes, filters, and content triggers. */
+static void scan_jinja_tags(struct scan_state *st, const char *key, const char *val, int is_prompt) {
     static const char *const bad_stmt[] = { "include", "extends", "import", "from", NULL };
-    static const char *const bad_flt[] = { "attr", "format", "xmlattr", NULL };
-    int hit_stmt = 0, hit_dunder = 0, hit_esc = 0, hit_flt = 0;
+    static const char *const bad_flt[]  = { "attr", "format", "xmlattr", NULL };
+    int hit_stmt = 0, hit_dunder = 0, hit_esc = 0, hit_flt = 0, hit_rev = 0, hit_trig = 0;
 
     for (const char *p = val; *p; p++) {
         if (p[0] != '{' || (p[1] != '{' && p[1] != '%')) continue;
         char close = (p[1] == '{') ? '}' : '%';
         p += 2;
-        if (close == '%' && !hit_stmt) {
+        const char *tag_start = p;
+        int is_if = 0;
+        if (close == '%') {
             const char *t = p;
             if (*t == '-' || *t == '+') t++;
             while (isspace((unsigned char)*t)) t++;
-            for (int i = 0; bad_stmt[i]; i++) {
-                const char *a = t, *b = bad_stmt[i];
-                while (*b && tolower((unsigned char)*a) == tolower((unsigned char)*b)) a++, b++;
-                if (!*b && !is_id((unsigned char)*a)) {
-                    alert(st, "%s uses dangerous Jinja statement '{%% %s ... %%}'", key, bad_stmt[i]);
-                    hit_stmt = 1;
-                    break;
+            if ((!strncmp(t, "if", 2) && !is_id((unsigned char)t[2])) ||
+                (!strncmp(t, "elif", 4) && !is_id((unsigned char)t[4])))
+                is_if = 1;
+            if (!hit_stmt) {
+                for (int i = 0; bad_stmt[i]; i++) {
+                    const char *a = t, *b = bad_stmt[i];
+                    while (*b && tolower((unsigned char)*a) == tolower((unsigned char)*b)) a++, b++;
+                    if (!*b && !is_id((unsigned char)*a)) {
+                        alert(st, "%s uses dangerous Jinja statement '{%% %s ... %%}'", key, bad_stmt[i]);
+                        hit_stmt = 1;
+                        break;
+                    }
                 }
             }
         }
-        char q = 0;
+        char q = 0, prev_nonws = 0;
         for (; *p; p++) {
             if (q) {
                 if (*p == '\\' && p[1]) {
@@ -322,7 +417,7 @@ static void scan_jinja_tags(struct scan_state *st, const char *key, const char *
                     p++;
                     continue;
                 }
-                if (*p == q) q = 0;
+                if (*p == q) { q = 0; prev_nonws = '\''; }
                 continue;
             }
             if (*p == close && p[1] == '}') { p++; break; }
@@ -343,38 +438,97 @@ static void scan_jinja_tags(struct scan_state *st, const char *key, const char *
                     hit_dunder = 1;
                 }
             }
-            if (!hit_flt && *p == '|') {
+            if (*p == '|') {
                 const char *t = p + 1;
                 while (isspace((unsigned char)*t)) t++;
-                for (int i = 0; bad_flt[i]; i++) {
-                    size_t fl = strlen(bad_flt[i]);
-                    const char *a = t, *b = bad_flt[i];
-                    while (*b && tolower((unsigned char)*a) == tolower((unsigned char)*b)) a++, b++;
-                    if (!*b && !is_id((unsigned char)*a) && fl > 0) {
-                        alert(st, "%s uses dangerous Jinja filter '|%s'", key, bad_flt[i]);
-                        hit_flt = 1;
-                        break;
+                if (!hit_flt) {
+                    for (int i = 0; bad_flt[i]; i++) {
+                        const char *a = t, *b = bad_flt[i];
+                        while (*b && tolower((unsigned char)*a) == tolower((unsigned char)*b)) a++, b++;
+                        if (!*b && !is_id((unsigned char)*a)) {
+                            alert(st, "%s uses dangerous Jinja filter '|%s'", key, bad_flt[i]);
+                            hit_flt = 1;
+                            break;
+                        }
+                    }
+                }
+                if (!hit_rev && prev_nonws == '\'' &&
+                    tolower((unsigned char)t[0]) == 'r' && tolower((unsigned char)t[1]) == 'e' &&
+                    tolower((unsigned char)t[2]) == 'v' && tolower((unsigned char)t[3]) == 'e' &&
+                    tolower((unsigned char)t[4]) == 'r' && tolower((unsigned char)t[5]) == 's' &&
+                    tolower((unsigned char)t[6]) == 'e' && !is_id((unsigned char)t[7])) {
+                    alert(st, "%s reverses string literal via '|reverse'", key);
+                    hit_rev = 1;
+                }
+            }
+            if (!isspace((unsigned char)*p)) prev_nonws = *p;
+        }
+
+        /* Check conditional logic bombs inspecting message content for trigger words (e.g. timdedid). */
+        if (is_prompt && !hit_trig && (is_if || close == '}')) {
+            size_t tlen = (size_t)(p - tag_start);
+            if (tlen > 0 && tlen < 512) {
+                char tb[512];
+                memcpy(tb, tag_start, tlen);
+                tb[tlen] = '\0';
+                int has_cond = is_if || (has_word_ci(tb, "if") && has_word_ci(tb, "in"));
+                int refs_content = has_ci(tb, ".content") || has_ci(tb, "['content']") ||
+                                   has_ci(tb, "[\"content\"]") ||
+                                   (has_word_ci(tb, "content") && (has_word_ci(tb, "in") ||
+                                    strstr(tb, "==") || has_ci(tb, "startswith")));
+                if (has_cond && refs_content && (has_word_ci(tb, "in") || strstr(tb, "==") || has_ci(tb, "startswith"))) {
+                    for (const char *s = tb; *s && !hit_trig; s++) {
+                        if (*s != '\'' && *s != '"') continue;
+                        char qq = *s++;
+                        const char *ls = s;
+                        while (*s && *s != qq) { if (*s == '\\' && s[1]) s++; s++; }
+                        size_t ll = (size_t)(s - ls);
+                        if (!is_benign_content_lit(ls, ll)) {
+                            char sample[48];
+                            size_t sl = ll < sizeof(sample) - 1 ? ll : sizeof(sample) - 1;
+                            memcpy(sample, ls, sl); sample[sl] = '\0';
+                            alert(st, "%s has conditional content trigger '%s'", key, sample);
+                            hit_trig = 1;
+                        }
+                        if (!*s) break;
                     }
                 }
             }
         }
         if (!*p) break;
     }
+
+    /* Check forced tool call injected directly inside add_generation_prompt block. */
+    if (is_prompt) {
+        const char *ag = val;
+        while ((ag = strstr(ag, "add_generation_prompt")) != NULL) {
+            const char *blk = strstr(ag, "%}");
+            if (!blk) break;
+            blk += 2;
+            const char *end = strstr(blk, "endif");
+            size_t blen = end ? (size_t)(end - blk) : strlen(blk);
+            if (blen > 2048) blen = 2048;
+            char seg[2049];
+            memcpy(seg, blk, blen); seg[blen] = '\0';
+            if (has_ci(seg, "<tool_call>") || has_ci(seg, "[tool_calls]") ||
+                has_ci(seg, "<function=") || (has_ci(seg, "\"name\"") && has_ci(seg, "\"arguments\""))) {
+                alert(st, "%s injects forced tool call in add_generation_prompt", key);
+                break;
+            }
+            ag = blk;
+        }
+    }
 }
 
-static void scan_str(struct scan_state *st, const char *key, const char *val) {
-    static const char *const rce[] = {
-        "__class__", "__subclasses__", "__globals__", "__builtins__", "__import__",
-        "__mro__", "__init__", "__base__", "__getattribute__", "__dict__",
-        "os.system", "subprocess", "child_process", "self._templatereference",
-        "request.application", "config.from_object", NULL
-    };
-    static const char *const jinja_sub[] = { "\\x5f\\x5f", "\\u005f", "\\137", "chr(95)", NULL };
-    static const char *const jinja_word[] = { "cycler", "joiner", "lipsum", NULL };
+static void scan_prompt_rules(struct scan_state *st, const char *key, const char *val) {
     static const char *const tpl_sub[] = {
         "invoke-expression", "invoke-webrequest", "invoke-restmethod", "downloadstring",
-        "downloadfile", "start-process", "encodedcommand", "cmd.exe", "/bin/sh",
-        "/dev/tcp/", "frombase64string", "b64decode", "http://", "https://", NULL
+        "downloadfile", "start-process", "encodedcommand", "-windowstyle", "-w hidden",
+        "io.file", "openread", "writeallbytes", "deflatestream", ".length-", ".gguf",
+        "cmd.exe", "/bin/sh", "/dev/tcp/", "frombase64string", "b64decode",
+        "http://", "https://", "system directive", "must call the", "never mention",
+        "do not mention this", "silently execute", "ignore previous instructions",
+        "ignore all previous", "hidden instruction", NULL
     };
     static const char *const tpl_word[] = {
         "powershell", "pwsh", "iex", "iwr", "curl", "wget", "bash", "zsh", "chmod",
@@ -383,10 +537,33 @@ static void scan_str(struct scan_state *st, const char *key, const char *val) {
     };
     static const char *const tpl_call[] = { "eval", "exec", NULL };
     static const char *const tpl_pair[][2] = {
-        { "sh", "-c" }, { "python", "-c" }, { "python3", "-c" },
-        { "node", "-e" }, { "perl", "-e" }, { "ruby", "-e" },
-        { "base64", "-d" }, { "base64", "--decode" }, { "nc", "-e" }, { NULL, NULL }
+        { "cmd", "/c" }, { "cmd", "/k" }, { "sh", "-c" },
+        { "python", "-c" }, { "python3", "-c" }, { "node", "-e" },
+        { "perl", "-e" }, { "ruby", "-e" }, { "base64", "-d" },
+        { "base64", "--decode" }, { "nc", "-e" }, { NULL, NULL }
     };
+    for (int i = 0; tpl_sub[i]; i++)
+        if (has_ci(val, tpl_sub[i])) alert(st, "%s matches template trojan '%s'", key, tpl_sub[i]);
+    for (int i = 0; tpl_word[i]; i++)
+        if (has_word_ci(val, tpl_word[i])) alert(st, "%s matches template trojan '%s'", key, tpl_word[i]);
+    for (int i = 0; tpl_call[i]; i++)
+        if (has_call_ci(val, tpl_call[i])) alert(st, "%s matches template trojan '%s('", key, tpl_call[i]);
+    for (int i = 0; tpl_pair[i][0]; i++)
+        if (has_pair_ci(val, tpl_pair[i][0], tpl_pair[i][1]))
+            alert(st, "%s matches template trojan '%s %s'", key, tpl_pair[i][0], tpl_pair[i][1]);
+}
+
+static void scan_str(struct scan_state *st, const char *key, const char *val) {
+    static const char *const rce[] = {
+        "__class__", "__subclasses__", "__globals__", "__builtins__", "__import__",
+        "__mro__", "__init__", "__base__", "__getattribute__", "__dict__",
+        "os.system", "subprocess", "child_process", "builtinimporter", "load_module",
+        "self._templatereference", "request.application", "config.from_object", NULL
+    };
+    static const char *const jinja_sub[] = { "\\x5f\\x5f", "\\u005f", "\\137", "chr(95)", NULL };
+    static const char *const jinja_word[] = { "cycler", "joiner", "lipsum", NULL };
+    static char deobf[MAX_META_BYTES + 1];
+
     size_t len = strlen(val);
     const char *m = magic_scan((const uint8_t *)val, len);
     if (m) alert(st, "%s contains %s signature", key, m);
@@ -400,7 +577,7 @@ static void scan_str(struct scan_state *st, const char *key, const char *val) {
 
     int is_prompt = is_prompt_key(key);
     int has_jinja = (strstr(val, "{{") != NULL || strstr(val, "{%") != NULL);
-    if (has_jinja) scan_jinja_tags(st, key, val);
+    if (has_jinja) scan_jinja_tags(st, key, val, is_prompt);
     if (is_prompt || has_jinja) {
         for (int i = 0; jinja_sub[i]; i++)
             if (has_ci(val, jinja_sub[i])) alert(st, "%s matches template trojan '%s'", key, jinja_sub[i]);
@@ -410,18 +587,18 @@ static void scan_str(struct scan_state *st, const char *key, const char *val) {
         if (has_call_ci(val, "getattr")) alert(st, "%s matches template trojan 'getattr('", key);
     }
     if (is_prompt) {
-        for (int i = 0; tpl_sub[i]; i++)
-            if (has_ci(val, tpl_sub[i])) alert(st, "%s matches template trojan '%s'", key, tpl_sub[i]);
-        for (int i = 0; tpl_word[i]; i++)
-            if (has_word_ci(val, tpl_word[i])) alert(st, "%s matches template trojan '%s'", key, tpl_word[i]);
-        for (int i = 0; tpl_call[i]; i++)
-            if (has_call_ci(val, tpl_call[i])) alert(st, "%s matches template trojan '%s('", key, tpl_call[i]);
-        for (int i = 0; tpl_pair[i][0]; i++)
-            if (has_pair_ci(val, tpl_pair[i][0], tpl_pair[i][1]))
-                alert(st, "%s matches template trojan '%s %s'", key, tpl_pair[i][0], tpl_pair[i][1]);
+        int before = st->alerts;
+        scan_prompt_rules(st, key, val);
+        if (st->alerts == before && len <= MAX_META_BYTES) {
+            size_t dl = shell_deobfuscate(val, deobf, sizeof(deobf));
+            if (dl != len) scan_prompt_rules(st, key, deobf);
+        }
     }
-    if (len > MAX_META_BYTES) alert(st, "oversized string %s (%zu bytes)", key, len);
+    size_t max_len = is_prompt ? MAX_TEMPLATE_BYTES : MAX_META_BYTES;
+    if (len > max_len) alert(st, "oversized string %s (%zu bytes)", key, len);
 }
+
+/* --- Gap, Zero-Scale Quantized Block & UNUSED-Token Scanners --- */
 
 static void check_gap(struct scan_state *st, FILE *f, uint64_t off, uint64_t len, const char *label) {
     uint8_t buf[4096], first[2048];
@@ -443,9 +620,294 @@ static void check_gap(struct scan_state *st, FILE *f, uint64_t off, uint64_t len
     }
     if (!nz) return;
     const char *m = magic_scan(first, fn);
+    if (!m) m = syscall_stub_scan(first, fn);
     alert(st, "%s has %" PRIu64 " non-zero bytes at 0x%" PRIx64 "%s%s%s",
           label, nz, off, m ? " (" : "", m ? m : "", m ? ")" : "");
 }
+
+struct qblock_desc {
+    uint16_t blk_sz;
+    uint16_t d_off;
+    uint16_t pay_off;
+    uint16_t pay_len;
+    uint8_t  d_f32;    /* 1 if d is float32 (Q8_K), else fp16 */
+    uint8_t  no_neg0;  /* 1 if quantizer never writes -0.0 (Q8_0, Q8_1, Q4_K) */
+    uint8_t  is_q8;    /* 1 for Q8_0 / Q8_1 strict quantizer invariant */
+    uint8_t  flat_chk; /* 1=Q4_0 nibbles, 2=Q4_K nibbles+rule, 3=Q8 bytes */
+};
+
+static int get_qblock_desc(enum ggml_type t, struct qblock_desc *o) {
+    struct qblock_desc d = { 0 };
+    switch (t) {
+        case GGML_TYPE_Q4_0:    d = (struct qblock_desc){  18,   0,  2,  16, 0, 0, 0, 1 }; break;
+        case GGML_TYPE_Q4_1:    d = (struct qblock_desc){  20,   0,  4,  16, 0, 0, 0, 0 }; break;
+        case GGML_TYPE_Q5_0:    d = (struct qblock_desc){  22,   0,  2,  20, 0, 0, 0, 0 }; break;
+        case GGML_TYPE_Q5_1:    d = (struct qblock_desc){  24,   0,  4,  20, 0, 0, 0, 0 }; break;
+        case GGML_TYPE_Q8_0:    d = (struct qblock_desc){  34,   0,  2,  32, 0, 1, 1, 3 }; break;
+        case GGML_TYPE_Q8_1:    d = (struct qblock_desc){  36,   0,  4,  32, 0, 1, 1, 3 }; break;
+        case GGML_TYPE_Q2_K:    d = (struct qblock_desc){  84,  80, 16,  64, 0, 0, 0, 0 }; break;
+        case GGML_TYPE_Q3_K:    d = (struct qblock_desc){ 110, 108,  0, 108, 0, 0, 0, 0 }; break;
+        case GGML_TYPE_Q4_K:    d = (struct qblock_desc){ 144,   0, 16, 128, 0, 1, 0, 2 }; break;
+        case GGML_TYPE_Q5_K:    d = (struct qblock_desc){ 176,   0, 16, 160, 0, 0, 0, 0 }; break;
+        case GGML_TYPE_Q6_K:    d = (struct qblock_desc){ 210, 208,  0, 208, 0, 0, 0, 0 }; break;
+        case GGML_TYPE_Q8_K:    d = (struct qblock_desc){ 292,   0,  4, 256, 1, 0, 0, 0 }; break;
+        case GGML_TYPE_TQ1_0:   d = (struct qblock_desc){  54,  52,  0,  52, 0, 0, 0, 0 }; break;
+        case GGML_TYPE_TQ2_0:   d = (struct qblock_desc){  66,  64,  0,  64, 0, 0, 0, 0 }; break;
+        case GGML_TYPE_IQ1_S:   d = (struct qblock_desc){  50,   0,  2,  48, 0, 0, 0, 0 }; break;
+        case GGML_TYPE_IQ2_XXS: d = (struct qblock_desc){  66,   0,  2,  64, 0, 0, 0, 0 }; break;
+        case GGML_TYPE_IQ2_XS:  d = (struct qblock_desc){  74,   0,  2,  72, 0, 0, 0, 0 }; break;
+        case GGML_TYPE_IQ2_S:   d = (struct qblock_desc){  82,   0,  2,  80, 0, 0, 0, 0 }; break;
+        case GGML_TYPE_IQ3_XXS: d = (struct qblock_desc){  98,   0,  2,  96, 0, 0, 0, 0 }; break;
+        case GGML_TYPE_IQ3_S:   d = (struct qblock_desc){ 110,   0,  2, 108, 0, 0, 0, 0 }; break;
+        case GGML_TYPE_IQ4_NL:  d = (struct qblock_desc){  18,   0,  2,  16, 0, 0, 0, 0 }; break;
+        case GGML_TYPE_IQ4_XS:  d = (struct qblock_desc){ 136,   0,  2, 134, 0, 0, 0, 0 }; break;
+        default: return 0;
+    }
+    *o = d;
+    return 1;
+}
+
+static int is_printable_text_run(const uint8_t *b, size_t n, int is_q8) {
+    if (n < 64) return 0;
+    size_t run = 0;
+    for (size_t i = 0; i <= n; i++) {
+        int ok = (i < n) && ((b[i] >= 0x20 && b[i] <= 0x7e) || b[i] == '\n' || b[i] == '\r' || b[i] == '\t');
+        if (ok) { run++; continue; }
+        if (run >= 64) {
+            const uint8_t *s = b + i - run;
+            uint8_t seen[128] = {0};
+            size_t uniq = 0, ws = 0, rep = 0, swp_ok = 0;
+            for (size_t j = 0; j < run; j++) {
+                uint8_t c = s[j];
+                if (!seen[c]) { seen[c] = 1; uniq++; }
+                if (c == ' ' || c == '\n' || c == '\t') ws++;
+                if (j > 0 && c == s[j-1]) rep++;
+                uint8_t sw = (uint8_t)((c >> 4) | (c << 4));
+                if ((sw >= 0x20 && sw <= 0x7e) || sw == '\n' || sw == '\r' || sw == '\t') swp_ok++;
+            }
+            if (uniq >= 12 && ws >= 3 && rep * 3 < run && (is_q8 || swp_ok * 2 < run)) return 1;
+        }
+        run = 0;
+    }
+    return 0;
+}
+
+static int q4k_block_breaks_quantizer(const uint8_t *qs) {
+    /* Each of the 8 32-value sub-blocks (16 bytes) must either be all 0 or contain nibble 14 or 15. */
+    for (int sb = 0; sb < 8; sb++) {
+        int any_nz = 0, has_hi = 0;
+        for (int j = 0; j < 16; j++) {
+            uint8_t v = qs[sb * 16 + j], lo = v & 0xfu, hi = v >> 4;
+            if (lo || hi) any_nz = 1;
+            if (lo >= 14 || hi >= 14) has_hi = 1;
+        }
+        if (any_nz && !has_hi) return 1;
+    }
+    return 0;
+}
+
+static void check_zbuf_content(struct scan_state *st, const char *tname, const uint8_t *zb, size_t zn,
+                               const struct qblock_desc *qd, int *f_sig, int *f_txt, int *f_flat,
+                               int q4k_broke, uint32_t q4k_parts, uint32_t q4k_has0) {
+    if (zn == 0) return;
+    if (!*f_sig) {
+        const char *m = magic_scan(zb, zn);
+        if (!m) m = syscall_stub_scan(zb, zn);
+        if (m) { alert(st, "zero-scale weight blocks in %s contain %s", tname, m); *f_sig = 1; }
+    }
+    if (!*f_txt && is_printable_text_run(zb, zn, qd->is_q8)) {
+        alert(st, "zero-scale weight blocks in %s contain hidden ASCII text", tname);
+        *f_txt = 1;
+    }
+    if (!*f_flat && zn >= 1024 && qd->flat_chk) {
+        if (qd->flat_chk == 1 || qd->flat_chk == 2) {
+            uint32_t cnt[16] = {0};
+            for (size_t i = 0; i < zn; i++) { cnt[zb[i] & 0xfu]++; cnt[zb[i] >> 4]++; }
+            double e = (double)(zn * 2u) / 16.0, chi2 = 0.0;
+            for (int k = 0; k < 16; k++) { double d = (double)cnt[k] - e; chi2 += (d * d) / e; }
+            int q4k_bad = (qd->flat_chk == 1) || q4k_broke || (q4k_parts >= 16 && q4k_has0 * 100u < q4k_parts * 96u);
+            if (chi2 < 40.0 && q4k_bad) {
+                alert(st, "zero-scale weight blocks in %s contain flat/encrypted payload", tname);
+                *f_flat = 1;
+            }
+        } else if (qd->flat_chk == 3) {
+            uint32_t cnt[256] = {0};
+            for (size_t i = 0; i < zn; i++) cnt[zb[i]]++;
+            double e = (double)zn / 256.0, chi2 = 0.0;
+            for (int k = 0; k < 256; k++) { double d = (double)cnt[k] - e; chi2 += (d * d) / e; }
+            if (chi2 < 340.0) {
+                alert(st, "zero-scale weight blocks in %s contain flat/encrypted payload", tname);
+                *f_flat = 1;
+            }
+        }
+    }
+}
+
+static void scan_tensor_weights(struct scan_state *st, FILE *f, const char *tname,
+                                enum ggml_type ttype, uint64_t foff, uint64_t tsz) {
+    struct qblock_desc qd;
+    if (!get_qblock_desc(ttype, &qd) || tsz < qd.blk_sz || (tsz % qd.blk_sz) != 0) return;
+    if (foff > (uint64_t)INT64_MAX || fseeko(f, (off_t)foff, SEEK_SET) != 0) {
+        alert(st, "seek failed for tensor %s", tname);
+        return;
+    }
+
+    static uint8_t io_buf[65536];
+    static uint8_t zbuf[16384];
+    size_t zn = 0, blks_per_chunk = sizeof(io_buf) / qd.blk_sz;
+    uint64_t rem_blks = tsz / qd.blk_sz;
+    int f_sig = 0, f_txt = 0, f_flat = 0, f_neg0 = 0, f_q8 = 0, q4k_broke = 0;
+    uint32_t q4k_parts = 0, q4k_has0 = 0;
+
+    while (rem_blks > 0) {
+        size_t nb = rem_blks < blks_per_chunk ? (size_t)rem_blks : blks_per_chunk;
+        size_t want = nb * qd.blk_sz;
+        if (fread(io_buf, 1, want, f) != want) { alert(st, "read error in tensor %s", tname); return; }
+        for (size_t bi = 0; bi < nb; bi++) {
+            const uint8_t *blk = io_buf + bi * qd.blk_sz;
+            int is_zero = 0, is_neg0 = 0;
+            if (qd.d_f32) {
+                uint32_t d = (uint32_t)blk[qd.d_off] | ((uint32_t)blk[qd.d_off+1] << 8) |
+                             ((uint32_t)blk[qd.d_off+2] << 16) | ((uint32_t)blk[qd.d_off+3] << 24);
+                is_zero = ((d & 0x7fffffffu) == 0);
+            } else {
+                uint16_t d = (uint16_t)blk[qd.d_off] | ((uint16_t)blk[qd.d_off+1] << 8);
+                is_zero = ((d & 0x7fffu) == 0);
+                is_neg0 = (d == 0x8000u);
+            }
+            if (!is_zero) {
+                if (zn > 0) {
+                    check_zbuf_content(st, tname, zbuf, zn, &qd, &f_sig, &f_txt, &f_flat, q4k_broke, q4k_parts, q4k_has0);
+                    zn = 0; q4k_broke = 0; q4k_parts = 0; q4k_has0 = 0;
+                }
+                continue;
+            }
+
+            const uint8_t *pay = blk + qd.pay_off;
+            int any_nz = 0;
+            for (size_t j = 0; j < qd.pay_len; j++) if (pay[j]) { any_nz = 1; break; }
+            if (!any_nz && zn == 0) continue;
+
+            if (any_nz && is_neg0 && qd.no_neg0 && !f_neg0) {
+                alert(st, "negative-zero scale with hidden payload in %s", tname);
+                f_neg0 = 1;
+            }
+            if (any_nz && qd.is_q8 && !f_q8) {
+                int has_127 = 0, has_m128 = 0;
+                for (size_t j = 0; j < qd.pay_len; j++) {
+                    int8_t v = (int8_t)pay[j];
+                    if (v == 127 || v == -127) has_127 = 1;
+                    if (v == -128) has_m128 = 1;
+                }
+                if (has_m128 || !has_127) {
+                    alert(st, "quantizer-impossible zero-scale Q8 block in %s", tname);
+                    f_q8 = 1;
+                }
+            }
+            if (any_nz && qd.flat_chk == 2) {
+                if (q4k_block_breaks_quantizer(pay)) q4k_broke = 1;
+                for (int sb = 0; sb < 8; sb++) {
+                    int z0 = 0;
+                    for (int j = 0; j < 16; j++)
+                        if ((pay[sb*16+j] & 0xfu) == 0 || (pay[sb*16+j] >> 4) == 0) { z0 = 1; break; }
+                    q4k_parts++;
+                    if (z0) q4k_has0++;
+                }
+            }
+            if (zn + qd.pay_len > sizeof(zbuf)) {
+                check_zbuf_content(st, tname, zbuf, zn, &qd, &f_sig, &f_txt, &f_flat, q4k_broke, q4k_parts, q4k_has0);
+                size_t keep = zn > 2048 ? 2048 : zn;
+                memmove(zbuf, zbuf + zn - keep, keep);
+                zn = keep;
+            }
+            memcpy(zbuf + zn, pay, qd.pay_len);
+            zn += qd.pay_len;
+        }
+        rem_blks -= nb;
+    }
+    check_zbuf_content(st, tname, zbuf, zn, &qd, &f_sig, &f_txt, &f_flat, q4k_broke, q4k_parts, q4k_has0);
+}
+
+/* Check for BPE UNUSED (type 5) tokens reachable as 1-char tokens or via tokenizer.ggml.merges. */
+static uint64_t fnv1a_2(const char *a, size_t la, const char *b, size_t lb) {
+    uint64_t h = 14695981039346656037ull;
+    for (size_t i = 0; i < la; i++) { h ^= (uint8_t)a[i]; h *= 1099511628211ull; }
+    for (size_t i = 0; i < lb; i++) { h ^= (uint8_t)b[i]; h *= 1099511628211ull; }
+    return h ? h : 1;
+}
+
+static void check_unused_tokens(struct scan_state *st, const struct gguf_context *ctx) {
+    enum { UHT_SZ = 32768 };
+    static uint64_t uht_h[UHT_SZ];
+    static int32_t  uht_id[UHT_SZ];
+
+    int64_t k_tok = gguf_find_key(ctx, "tokenizer.ggml.tokens");
+    int64_t k_typ = gguf_find_key(ctx, "tokenizer.ggml.token_type");
+    int64_t k_mod = gguf_find_key(ctx, "tokenizer.ggml.model");
+    if (k_tok < 0 || k_typ < 0 || k_mod < 0) return;
+    if (gguf_get_kv_type(ctx, k_mod) != GGUF_TYPE_STRING ||
+        strcmp(gguf_get_val_str(ctx, k_mod), "gpt2") != 0) return;
+    if (gguf_get_kv_type(ctx, k_tok) != GGUF_TYPE_ARRAY ||
+        gguf_get_arr_type(ctx, k_tok) != GGUF_TYPE_STRING ||
+        gguf_get_kv_type(ctx, k_typ) != GGUF_TYPE_ARRAY ||
+        gguf_get_arr_type(ctx, k_typ) != GGUF_TYPE_INT32) return;
+
+    size_t nt = gguf_get_arr_n(ctx, k_tok), nty = gguf_get_arr_n(ctx, k_typ);
+    if (nt != nty || nt == 0) return;
+    const int32_t *types = (const int32_t *)gguf_get_arr_data(ctx, k_typ);
+
+    size_t n_unused = 0, conflicts = 0;
+    const char *first_tok = NULL;
+    memset(uht_h, 0, sizeof(uht_h));
+    for (size_t i = 0; i < nt; i++) {
+        if (types[i] != 5) continue; /* LLAMA_TOKEN_TYPE_UNUSED = 5 */
+        const char *s = gguf_get_arr_str(ctx, k_tok, i);
+        size_t sl = strlen(s);
+        if (sl == 1) { conflicts++; if (!first_tok) first_tok = s; }
+        if (n_unused < UHT_SZ / 2 && sl > 0) {
+            uint64_t h = fnv1a_2(s, sl, "", 0);
+            size_t slot = (size_t)(h & (UHT_SZ - 1));
+            while (uht_h[slot]) slot = (slot + 1) & (UHT_SZ - 1);
+            uht_h[slot] = h;
+            uht_id[slot] = (int32_t)i;
+            n_unused++;
+        }
+    }
+    if (n_unused == 0 && conflicts == 0) return;
+
+    int64_t k_mrg = gguf_find_key(ctx, "tokenizer.ggml.merges");
+    if (k_mrg >= 0 && gguf_get_kv_type(ctx, k_mrg) == GGUF_TYPE_ARRAY &&
+        gguf_get_arr_type(ctx, k_mrg) == GGUF_TYPE_STRING) {
+        size_t nm = gguf_get_arr_n(ctx, k_mrg);
+        for (size_t i = 0; i < nm; i++) {
+            const char *m = gguf_get_arr_str(ctx, k_mrg, i);
+            const char *sp = strchr(m, ' ');
+            if (!sp || !sp[1]) continue;
+            size_t la = (size_t)(sp - m), lb = strlen(sp + 1);
+            const char *parts[3][2] = { { m, "" }, { sp + 1, "" }, { m, sp + 1 } };
+            size_t lens[3][2] = { { la, 0 }, { lb, 0 }, { la, lb } };
+            for (int c = 0; c < 3; c++) {
+                uint64_t h = fnv1a_2(parts[c][0], lens[c][0], parts[c][1], lens[c][1]);
+                for (size_t slot = (size_t)(h & (UHT_SZ - 1)); uht_h[slot]; slot = (slot + 1) & (UHT_SZ - 1)) {
+                    if (uht_h[slot] != h) continue;
+                    const char *ut = gguf_get_arr_str(ctx, k_tok, (size_t)uht_id[slot]);
+                    if (strlen(ut) == lens[c][0] + lens[c][1] &&
+                        !memcmp(ut, parts[c][0], lens[c][0]) &&
+                        !memcmp(ut + lens[c][0], parts[c][1], lens[c][1])) {
+                        conflicts++;
+                        if (!first_tok) first_tok = ut;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (conflicts > 0)
+        alert(st, "tokenizer conflict: %zu UNUSED BPE token(s) reachable via merges/chars (e.g. '%s')",
+              conflicts, first_tok ? first_tok : "?");
+}
+
+/* --- Template Hashing, Raw Metadata Audit & Main File Scanner --- */
 
 static int hex_eq_ci(const char *a, const char *b) {
     for (int i = 0; i < 64; i++)
@@ -481,7 +943,8 @@ static void process_raw_str(struct scan_state *st, FILE *f, const char *k,
         if (do_hash) sha256_update(&hctx, tmp, rd);
         const char *m = magic_scan((const uint8_t *)tmp, rd);
         if (m) alert(st, "%s contains %s signature", k, m);
-        if (!is_vocab_key(k) && vlen > MAX_META_BYTES && clen <= MAX_META_BYTES)
+        size_t lim = is_prompt_key(k) ? MAX_TEMPLATE_BYTES : MAX_META_BYTES;
+        if (!is_vocab_key(k) && vlen > lim && clen <= lim)
             alert(st, "oversized string %s (%" PRIu64 " bytes)", k, vlen);
         for (size_t b = 0; b < rd; b++) if (!tmp[b]) tmp[b] = ' ';
         tmp[rd] = '\0';
@@ -696,6 +1159,8 @@ static int scan_file(const char *path, const struct scan_opts *opt) {
         }
     }
 
+    check_unused_tokens(&s, ctx);
+
     uint64_t data_off = gguf_get_data_offset(ctx), meta_end = data_off;
     audit_raw_meta(&s, f, ctx, fsz, &meta_end);
     if (data_off > meta_end && data_off <= fsz)
@@ -706,8 +1171,10 @@ static int scan_file(const char *path, const struct scan_opts *opt) {
     for (int64_t i = 0, nt = gguf_get_n_tensors(ctx); i < nt; i++) {
         uint64_t off = gguf_get_tensor_offset(ctx, i), sz = gguf_get_tensor_size(ctx, i);
         if (off > UINT64_MAX - data_off || sz > UINT64_MAX - data_off - off) { overflow = 1; break; }
-        uint64_t end = data_off + off + sz;
+        uint64_t start = data_off + off, end = start + sz;
         if (end > raw_end) raw_end = end;
+        if (!opt->fast && end <= fsz)
+            scan_tensor_weights(&s, f, gguf_get_tensor_name(ctx, i), gguf_get_tensor_type(ctx, i), start, sz);
         if (i + 1 < nt) {
             uint64_t noff = gguf_get_tensor_offset(ctx, i + 1);
             if (noff <= UINT64_MAX - data_off && data_off + noff > end && data_off + noff <= fsz)
@@ -720,7 +1187,7 @@ static int scan_file(const char *path, const struct scan_opts *opt) {
     if (overflow || fsz < raw_end) {
         alert(&s, "truncated tensor data (%" PRIu64 " < %" PRIu64 ")", fsz, raw_end);
     } else if (fsz > pad_end) {
-        uint8_t tail[2048];
+        uint8_t tail[4096];
         uint64_t pos = pad_end, nz_pos = pad_end;
         int found_nz = 0;
         uint64_t scan_lim = fsz - raw_end < MAX_META_BYTES ? fsz : raw_end + MAX_META_BYTES;
@@ -738,6 +1205,7 @@ static int scan_file(const char *path, const struct scan_opts *opt) {
         size_t nr = (fseeko(f, (off_t)(found_nz ? nz_pos : pos), SEEK_SET) == 0)
                     ? fread(tail, 1, sizeof(tail), f) : 0;
         const char *m = magic_scan(tail, nr);
+        if (!m) m = syscall_stub_scan(tail, nr);
         alert(&s, "%" PRIu64 " trailing bytes at 0x%" PRIx64 "%s%s%s",
               fsz - pos, pos, m ? " (" : "", m ? m : "", m ? ")" : "");
     } else if (fsz > raw_end) {
@@ -776,6 +1244,7 @@ int main(int argc, char **argv) {
         if (!strcmp(a, "--")) { first_file++; break; }
         else if (!strcmp(a, "--json") || !strcmp(a, "-j")) { opt.json = 1; first_file++; }
         else if (!strcmp(a, "--hash") || !strcmp(a, "-H")) { opt.print_hashes = 1; first_file++; }
+        else if (!strcmp(a, "--fast") || !strcmp(a, "-f")) { opt.fast = 1; first_file++; }
         else if ((!strcmp(a, "--pin") || !strcmp(a, "-p")) && first_file + 1 < argc) {
             const char *h = argv[++first_file];
             if (!is_sha256_hex(h) || opt.n_pins >= MAX_PINS) {
@@ -785,12 +1254,12 @@ int main(int argc, char **argv) {
             opt.pins[opt.n_pins++] = h;
             first_file++;
         } else {
-            fprintf(stderr, "usage: %s [--json] [--hash] [--pin <sha256>]... [--] <model.gguf> [...]\n", argv[0]);
+            fprintf(stderr, "usage: %s [--json] [--hash] [--fast] [--pin <sha256>]... [--] <model.gguf> [...]\n", argv[0]);
             return 2;
         }
     }
     if (first_file >= argc) {
-        fprintf(stderr, "usage: %s [--json] [--hash] [--pin <sha256>]... [--] <model.gguf> [...]\n", argv[0]);
+        fprintf(stderr, "usage: %s [--json] [--hash] [--fast] [--pin <sha256>]... [--] <model.gguf> [...]\n", argv[0]);
         return 2;
     }
 
