@@ -4,11 +4,12 @@ Minimal pure C11 utility using `ggml`'s `gguf.h` C API to inspect `.gguf` model 
 
 ## What It Checks
 
-- **Trailing payloads past final tensor** — compares file size against `gguf_get_data_offset` + aligned end of tensor data to catch appended binaries/archives (e.g. RATs appended past the last tensor) and classifies common magic signatures (`ELF`, `PE/EXE`, `Mach-O`, `ZIP`, `GZIP`, `ZSTD`, `#!` scripts, Python pickle).
-- **Dead-space & alignment-padding smuggling** — flags abnormal `general.alignment` (> 4096 bytes) and scans inter-tensor and final alignment padding gaps for non-zero bytes.
-- **Chat template SSTI & inference-time droppers** — scans string metadata for Jinja2/Python RCE primitives (`__class__`, `__subclasses__`, `__globals__`, `__builtins__`, `__import__`, `__mro__`, `os.system`, `subprocess`, `popen`), stealth obfuscation (ANSI `ESC`, Unicode bidi overrides, Unicode tag smuggling `U+E0000–U+E007F`), and `chat_template` keys specifically for filter bypasses (`|attr(`, `\x5f\x5f`, `cycler`, `joiner`, `lipsum`) and command-dropper patterns (`powershell`, `cmd.exe`, `invoke-expression`, `iex`, `curl`, `wget`, `bash`, `/bin/sh`, `chmod +x`, `base64 -d`, `http(s)://`, etc.).
-- **Embedded metadata blobs & oversized tokens** — checks all non-string metadata arrays for executable/archive magic headers, flags oversized non-vocabulary strings/arrays (> 64 KiB), and flags oversized individual vocabulary tokens (> 4 KiB).
-- **Structural integrity** — flags malformed/unparseable GGUF files and truncated tensor data.
+- **Trailing payloads past final tensor** — compares file size against `gguf_get_data_offset` + aligned end of tensor data to catch appended binaries/archives (e.g. RATs appended past the last tensor) and scans for magic signatures (`ELF`, `PE/EXE`, `Mach-O`, `ZIP`, `GZIP`, `ZSTD`, `#!` scripts, Python pickle).
+- **Complete dead-space & alignment-padding auditing** — flags abnormal `general.alignment` (> 4096 bytes) and scans **all three** padding zones for non-zero bytes: header-to-data padding, inter-tensor padding, and final tensor padding.
+- **Embedded NUL-byte smuggling** — walks serialized GGUF v2/v3 metadata lengths on disk to catch embedded `\0` bytes in string values and string arrays (which `gguf_get_val_str()` truncates as C strings) and scans the hidden tail bytes after `\0`.
+- **Chat template SSTI & inference-time droppers** — scans non-vocabulary string metadata for Jinja2/Python RCE primitives (`__class__`, `__subclasses__`, `__globals__`, `__builtins__`, `__import__`, `__mro__`, `__init__`, `__base__`, `__getattribute__`, `__dict__`, `os.system`, `subprocess`, `popen(`, `self._TemplateReference`, `request.application`, `config.from_object`), stealth obfuscation (ANSI `ESC`, Unicode bidi overrides, Unicode tag smuggling `U+E0000–U+E007F`), and `chat_template` keys specifically for filter/escape bypasses (`attr(`, `\x5f\x5f`, `\u005f`, `\137`, `chr(95)`, `cycler`, `joiner`, `lipsum`) and command-dropper patterns (`powershell`, `pwsh`, `cmd.exe`, `invoke-expression`, `iex`, `curl`, `wget`, `bash`, `/bin/sh`, `sh -c`, `osascript`, `mshta`, `certutil`, `chmod +x`, `/dev/tcp/`, `nc -e`, `base64 -d/--decode`, `frombase64string`, `b64decode`, `eval(`, `exec(`, `python/python3 -c`, `http(s)://`) with word/call boundary matching to avoid false positives on ordinary prose.
+- **Embedded metadata blobs & oversized fields** — scans all non-string metadata arrays (including offset-shifted payloads inside the buffer) for binary magic signatures, flags oversized non-vocabulary strings, string arrays (cumulative bytes), and binary/numeric arrays (> 64 KiB), and flags oversized individual vocabulary tokens (> 4 KiB).
+- **Structural integrity** — flags malformed/unparseable GGUF files, truncated tensor data, and rejects non-regular files (e.g. directories) with an I/O error.
 
 ## Build & Test
 
@@ -36,8 +37,8 @@ If linking against a static `libggml-base.a`, pass `LDLIBS="-lggml-base -lc++ -l
 Exit codes:
 - `0` — clean (no alerts)
 - `1` — one or more alerts or malformed GGUF
-- `2` — usage or I/O error
+- `2` — usage or I/O error (e.g. missing file or directory)
 
-## Known Limitation
+## Scope & Limitations
 
-`gguf.h`'s `gguf_get_val_str()` returns a NUL-terminated C string without exposing the serialized byte length, so content hidden after an embedded `\0` byte inside a GGUF string value is not visible through the public `gguf.h` API alone.
+`gguf-scan` inspects file structure, dead space, and metadata/templates. Like any static file inspector, it cannot detect behavioral or trigger-word backdoors trained purely into the neural network's tensor weights.

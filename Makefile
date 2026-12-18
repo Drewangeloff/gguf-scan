@@ -1,5 +1,5 @@
 CC          ?= cc
-GGML_PREFIX ?= $(shell brew --prefix ggml 2>/dev/null || echo /usr/local)
+GGML_PREFIX ?= $(shell d=$$(brew --prefix ggml 2>/dev/null); [ -d "$$d/include" ] && echo "$$d" || echo /usr/local)
 CFLAGS      ?= -std=c11 -O2 -Wall -Wextra -Werror -pedantic
 CPPFLAGS    += -I$(GGML_PREFIX)/include
 LDFLAGS     += -L$(GGML_PREFIX)/lib -Wl,-rpath,$(GGML_PREFIX)/lib
