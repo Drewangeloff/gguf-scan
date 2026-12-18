@@ -8,7 +8,7 @@
 static void run_one_input(const char *tmp_path, const uint8_t *data, size_t size) {
     FILE *f = fopen(tmp_path, "wb");
     if (!f) return;
-    if (size > 0) (void)fwrite(data, 1, size, f);
+    if (size > 0 && fwrite(data, 1, size, f) != size) { fclose(f); return; }
     fclose(f);
 
     static const char *const dummy_pin =
@@ -24,8 +24,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     static char tmp_path[128] = {0};
     if (!tmp_path[0]) {
         snprintf(tmp_path, sizeof(tmp_path), "/tmp/gguf_scan_libfuzz_%ld.gguf", (long)getpid());
-        (void)freopen("/dev/null", "w", stdout);
-        (void)freopen("/dev/null", "w", stderr);
+        if (!freopen("/dev/null", "w", stdout) || !freopen("/dev/null", "w", stderr)) abort();
     }
     run_one_input(tmp_path, data, size);
     return 0;

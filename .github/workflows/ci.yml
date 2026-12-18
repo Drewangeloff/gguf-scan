@@ -61,7 +61,8 @@ jobs:
           GGML_PREFIX="$PWD/_ggml/ggml-1.3.0/build"
           make CC=${{ matrix.cc }} GGML_PREFIX="$GGML_PREFIX" LDLIBS="-lggml-base ${{ matrix.cxxlib }} -lm -lpthread" test
           make CC=${{ matrix.cc }} GGML_PREFIX="$GGML_PREFIX" LDLIBS="-lggml-base ${{ matrix.cxxlib }} -lm -lpthread" fuzz
-          ./gguf_scan --json /tmp /nonexistent.gguf 2>/dev/null | python3 -m json.tool > /dev/null || true
+          OUT=$(./gguf_scan --json /tmp /nonexistent.gguf 2>/dev/null || true)
+          printf '%s\n' "$OUT" | python3 -m json.tool > /dev/null
 
       - name: Sanitizer build (ASan/UBSan) + tests + mutation fuzzer
         run: |

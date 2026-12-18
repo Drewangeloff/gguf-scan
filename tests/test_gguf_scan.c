@@ -288,7 +288,7 @@ int main(int argc, char **argv) {
         size_t sz = (size_t)ftello(f);
         uint8_t *buf = malloc(sz);
         rewind(f);
-        fread(buf, 1, sz, f);
+        if (fread(buf, 1, sz, f) != sz) { perror("fread"); return 2; }
         for (size_t i = 0; i + 4 <= sz; i++) {
             if (!memcmp(buf + i, "XXXX", 4)) {
                 buf[i] = '\0';
@@ -319,7 +319,7 @@ int main(int argc, char **argv) {
         size_t sz = (size_t)ftello(f);
         uint8_t *buf = malloc(sz);
         rewind(f);
-        fread(buf, 1, sz, f);
+        if (fread(buf, 1, sz, f) != sz) { perror("fread"); return 2; }
         for (size_t i = 0; i + 520 <= sz; i++) {
             if (!memcmp(buf + i, "PEPL", 4)) {
                 uint8_t pe[512];
@@ -604,7 +604,7 @@ int main(int argc, char **argv) {
     /* Cleanup temp directory */
     char rm_cmd[600];
     snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf '%s'", dir);
-    (void)system(rm_cmd);
+    if (system(rm_cmd) != 0) fprintf(stderr, "warning: cleanup failed for %s\n", dir);
 
     printf("\nSummary: %d passed, %d failed\n", passed, failed);
     return failed ? 1 : 0;
