@@ -49,7 +49,7 @@ jobs:
           #define GGML_COMMIT  "v1.3.0"
           EOF
           for f in src/ggml.c src/ggml-alloc.c src/ggml-quants.c; do
-            ${{ matrix.cc }} -std=c11 -O2 -Iinclude -Isrc -Ibuild -c "$f" -o "build/$(basename "$f").o"
+            ${{ matrix.cc }} -std=gnu11 -D_GNU_SOURCE -O2 -Iinclude -Isrc -Ibuild -c "$f" -o "build/$(basename "$f").o"
           done
           for f in src/ggml.cpp src/ggml-backend.cpp src/ggml-backend-meta.cpp src/ggml-opt.cpp src/ggml-threading.cpp src/gguf.cpp; do
             ${{ matrix.cxx }} -std=c++17 -O2 -Iinclude -Isrc -Ibuild -c "$f" -o "build/$(basename "$f").o"
