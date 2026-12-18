@@ -350,6 +350,41 @@ int main(int argc, char **argv) {
     save_and_free(ctx, gctx, p);
     run_case(bin, "obfuscated_attr_spaces", p, 1, "template trojan 'attr('", NULL);
 
+    /* 13b. Generic Jinja dunder attribute (not in fixed rce[] list: __code__) */
+    snprintf(p, sizeof(p), "%s/jinja_dunder_attr.gguf", dir);
+    ctx = make_base(&gctx, 1);
+    gguf_set_val_str(ctx, "tokenizer.chat_template", "{{ fn.__code__ }}");
+    save_and_free(ctx, gctx, p);
+    run_case(bin, "jinja_generic_dunder_attr", p, 1, "dunder attribute", NULL);
+
+    /* 13c. Generic Jinja dunder bracket index (not in fixed rce[] list: __reduce__) */
+    snprintf(p, sizeof(p), "%s/jinja_dunder_idx.gguf", dir);
+    ctx = make_base(&gctx, 1);
+    gguf_set_val_str(ctx, "tokenizer.chat_template", "{{ x['__reduce__'] }}");
+    save_and_free(ctx, gctx, p);
+    run_case(bin, "jinja_generic_dunder_key", p, 1, "dunder key", NULL);
+
+    /* 13d. Obfuscated hex escape inside Jinja string ('\x6f\x73' = "os") */
+    snprintf(p, sizeof(p), "%s/jinja_hex_esc.gguf", dir);
+    ctx = make_base(&gctx, 1);
+    gguf_set_val_str(ctx, "tokenizer.chat_template", "{{ '\\x6f\\x73' }}");
+    save_and_free(ctx, gctx, p);
+    run_case(bin, "jinja_hex_escape_tag", p, 1, "obfuscated escape inside Jinja", NULL);
+
+    /* 13e. Dangerous Jinja filter |format */
+    snprintf(p, sizeof(p), "%s/jinja_format_flt.gguf", dir);
+    ctx = make_base(&gctx, 1);
+    gguf_set_val_str(ctx, "tokenizer.chat_template", "{{ '%s' | format(x) }}");
+    save_and_free(ctx, gctx, p);
+    run_case(bin, "jinja_format_filter", p, 1, "dangerous Jinja filter '|format'", NULL);
+
+    /* 13f. Unclosed Jinja tag (must not crash or hang) */
+    snprintf(p, sizeof(p), "%s/jinja_unclosed.gguf", dir);
+    ctx = make_base(&gctx, 1);
+    gguf_set_val_str(ctx, "tokenizer.chat_template", "{{ unclosed_expr");
+    save_and_free(ctx, gctx, p);
+    run_case(bin, "jinja_unclosed_safe", p, 0, "[OK]", NULL);
+
     /* 14. Dropper: isolated |iex without trailing space */
     snprintf(p, sizeof(p), "%s/drop_iex.gguf", dir);
     ctx = make_base(&gctx, 1);
@@ -536,6 +571,35 @@ int main(int argc, char **argv) {
     /* 30. Nonexistent file -> exit code 2 */
     snprintf(p, sizeof(p), "%s/does_not_exist.gguf", dir);
     run_case(bin, "missing_file", p, 2, NULL, NULL);
+
+    /* 31. --hash outputs exact NIST SHA-256 of tokenizer.chat_template ("abc") */
+    snprintf(p, sizeof(p), "%s/hash_abc.gguf", dir);
+    ctx = make_base(&gctx, 1);
+    gguf_set_val_str(ctx, "tokenizer.chat_template", "abc");
+    save_and_free(ctx, gctx, p);
+    {
+        const char *abc_sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        const char *wrong_sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        char cmd[1200];
+        snprintf(cmd, sizeof(cmd), "'%s' --hash '%s' 2>&1", bin, p);
+        run_cmd("template_hash_nist_abc", cmd, 0, abc_sha, "[OK]", "[ALERT]");
+
+        /* 32. --pin matching SHA-256 passes */
+        snprintf(cmd, sizeof(cmd), "'%s' --pin %s '%s' 2>&1", bin, abc_sha, p);
+        run_cmd("template_pin_match", cmd, 0, "[OK]", NULL, "[ALERT]");
+
+        /* 33. --pin catches stealth/semantic template swap with zero bad keywords */
+        snprintf(cmd, sizeof(cmd), "'%s' --pin %s '%s' 2>&1", bin, wrong_sha, p);
+        run_cmd("template_pin_mismatch", cmd, 1, "unpinned template", abc_sha, NULL);
+
+        /* 34. Invalid --pin value -> exit code 2 */
+        snprintf(cmd, sizeof(cmd), "'%s' --pin not_a_sha256 '%s' 2>&1", bin, p);
+        run_cmd("template_pin_invalid", cmd, 2, "invalid", NULL, NULL);
+
+        /* 35. --json emits valid JSON with status, alerts, and hashes */
+        snprintf(cmd, sizeof(cmd), "'%s' --json '%s' '%s' 2>/dev/null", bin, p, p_elf);
+        run_cmd("json_output_format", cmd, 1, "\"status\":\"ok\"", abc_sha, NULL);
+    }
 
     /* Cleanup temp directory */
     char rm_cmd[600];
