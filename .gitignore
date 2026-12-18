@@ -1,0 +1,5 @@
+gguf_scan
+tests/test_gguf_scan
+*.o
+*.dSYM/
+.DS_Store
