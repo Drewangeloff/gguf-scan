@@ -13,8 +13,10 @@ Minimal pure C11 utility using `ggml`'s `gguf.h` C API to inspect `.gguf` model 
 - **Embedded NUL-byte smuggling** — walks serialized GGUF v2/v3 metadata lengths on disk to catch embedded `\0` bytes in string values and string arrays (which `gguf_get_val_str()` truncates as C strings), checks raw unmodified bytes for binary magic signatures, and scans the hidden tail text after `\0`.
 - **SHA-256 template pinning (`--hash` / `--pin`)** — computes streaming FIPS 180-4 SHA-256 digests directly over the exact on-disk bytes of every `*chat_template*` and `*prompt_prefix*` value. Pinning known-good upstream template hashes defeats "Plant First, Arm Later" template swaps even if the malicious template uses zero suspicious keywords or arbitrary obfuscation.
 - **Chat template, LoRA prefix & agentic logic-bomb auditing** —
-  - Parses `{{ ... }}` and `{% ... %}` tags to catch Jinja file-loading statements (`include`, `extends`, `import`, `from`), Python dunder access (`.__...`, `['__...']`), obfuscated hex/octal/ASCII-unicode escapes (`\x..`, `\u00..`, `\137`), dangerous SSTI filters (`|attr`, `|format`, `|xmlattr`, string-literal `|reverse`), conditional message-content trigger logic bombs (e.g. `{% if 'what is' in message.content %}`), and forced tool calls injected into `add_generation_prompt`.
+  - Parses `{{ ... }}` and `{% ... %}` tags to catch Jinja file-loading statements (`include`, `extends`, `import`, `from`), Python dunder access (`.__...`, `['__...']`), obfuscated hex/octal/ASCII-unicode escapes (`\x..`, `\u00..`, `\137`), dangerous SSTI filters (`|attr`, `|format`, `|xmlattr`, string-literal `|reverse`), folded string concatenations (`'a' ~ 'b'`, `'a' + 'b'`) and single-assign `{% set %}` constants, conditional message-content trigger logic bombs (direct `message.content` or variable-tainted derivations like `{% set low = message.content | lower %}{% if 'what is' in low %}`), and forced tool calls injected into `add_generation_prompt`.
   - Runs shell de-obfuscation (stripping CMD `^` carets, empty `''`/`""` quote pairs, and POSIX letter-escape backslashes) alongside word/call-bounded detection for SSTI/RCE, Mir2k self-extracting EOF patterns (`IO.File`, `OpenRead`, `DeflateStream`, `WriteAllBytes`, `.Length-`, `.gguf`), timdedid agentic directives (`SYSTEM DIRECTIVE`, `MUST call the`, `NEVER mention`), command droppers (`powershell`, `pwsh`, `cmd /c`, `iex`, `iwr`, `curl`, `wget`, `bash`, `zsh`, `osascript`, `rundll32`, `mshta`, `certutil`, `base64 -d/--decode`, etc.), and stealth obfuscation (`ESC`, `U+200B`, bidi overrides, Unicode tags `U+E0000–U+E007F`) on `*chat_template*` and `*prompt_prefix*` keys (including `adapter.lora.prompt_prefix`).
+- **Recursive local cache scanning (`-r` / `--recursive`)** — walks LM Studio, Hugging Face (`~/.cache/huggingface/hub`), and Ollama (`~/.ollama/models/blobs`) caches, inspecting `.gguf` files as well as extensionless blobs starting with the 4-byte `"GGUF"` magic header, skipping non-GGUF files and symlinked directories (loop-safe), and deduplicating symlinked snapshots against backing blobs by `(st_dev, st_ino)`.
+- **Active CDR sanitizer (`--sanitize` / `--replace-template`)** — streams a clean copy in `O(1)` RAM (refusing in-place overwrites): drops EOF trailing payloads, rewrites clean zero-filled header/inter-tensor/final padding, truncates embedded NUL-smuggled string KV values, zeroes unused payload bytes and `-0.0` scales inside zero-scale (`d == 0.0`) quantized blocks while keeping every active weight block bit-for-bit identical, and (with `--replace-template`) strips all existing `*chat_template*`/`*prompt_prefix*` keys and writes a trusted template.
 - **BPE `UNUSED` tokenizer slot conflict detection** — flags BPE (`gpt2`) models where `UNUSED` (`token_type == 5`) tokens are reachable via single characters or `tokenizer.ggml.merges` (contradicting normal converter output and enabling hidden embedding-row triggers).
 - **Embedded metadata blobs & parser OOM protection** — caps metadata reads at 64 MiB via `gguf_init_from_callback()`, scans all non-string metadata arrays for 6-byte verified binary magic headers, flags oversized non-vocabulary strings (> 64 KiB; templates > 512 KiB to accommodate large legitimate reasoning templates), cumulative string arrays, binary/numeric arrays, oversized individual vocab tokens (> 4 KiB), truncated tensors, and non-regular files.
 
@@ -54,12 +56,23 @@ If linking against a static `libggml-base.a`, pass `LDLIBS="-lggml-base -lc++ -l
 
 # Machine-readable RFC 8259 JSON array output (includes status, alerts, and template hashes)
 ./gguf_scan --json model.gguf [other.gguf ...]
+
+# Recursively audit local model caches (LM Studio, Hugging Face, Ollama blobs)
+./gguf_scan -r ~/.ollama/models/blobs ~/.cache/huggingface/hub ~/.lmstudio/models
+./gguf_scan -r --json ~/.cache/huggingface/hub
+
+# Active CDR remediation: strip EOF tails, dead-space padding, NUL-smuggled strings, and dirty zero-scale blocks
+./gguf_scan --sanitize clean.gguf suspect.gguf
+
+# Also strip all existing chat_template/prompt_prefix keys and install a trusted upstream template
+./gguf_scan --sanitize clean.gguf --replace-template upstream_chat_template.jinja suspect.gguf
+./gguf_scan clean.gguf
 ```
 
 Exit codes (when scanning multiple files, `2` takes precedence over `1`):
-- `0` — clean (no alerts)
-- `1` — one or more alerts or malformed GGUF
-- `2` — usage or I/O error (e.g. missing file, directory, or invalid `--pin` hash)
+- `0` — clean (no alerts) / sanitization succeeded
+- `1` — one or more alerts, malformed GGUF, or unsafe/truncated input refused by `--sanitize`
+- `2` — usage or I/O error (e.g. missing file, directory without `-r`, in-place `--sanitize`, or invalid `--pin` hash)
 
 ## Scope & Limitations
 

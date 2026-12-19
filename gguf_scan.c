@@ -1,8 +1,9 @@
-/* gguf_scan.c — minimal C11 GGUF trojan-horse inspector using ggml's gguf.h */
+/* gguf_scan.c — minimal C11 GGUF trojan-horse inspector & sanitizer using ggml's gguf.h */
 #define _POSIX_C_SOURCE 200809L
 #define _FILE_OFFSET_BITS 64
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <stdarg.h>
@@ -25,9 +26,12 @@
 struct scan_opts {
     int json;
     int print_hashes;
-    int fast; /* --fast: skip quantized weight zero-scale scan */
+    int fast;      /* --fast: skip quantized weight zero-scale scan */
+    int recursive; /* -r: walk directories, detect GGUF magic (Ollama/HF/LM Studio) */
     int n_pins;
     const char *pins[MAX_PINS];
+    const char *sanitize_out;
+    const char *replace_tpl;
 };
 
 struct hash_rec {
@@ -371,18 +375,176 @@ static int is_benign_content_lit(const char *lit, size_t n) {
     return 0;
 }
 
-/* Audit {{ ... }} and {% ... %} tags for statements, dunders, escapes, filters, and content triggers. */
+static void scan_rce_rules(struct scan_state *st, const char *key, const char *val) {
+    static const char *const rce[] = {
+        "__class__", "__subclasses__", "__globals__", "__builtins__", "__import__",
+        "__mro__", "__init__", "__base__", "__getattribute__", "__dict__",
+        "os.system", "subprocess", "child_process", "builtinimporter", "load_module",
+        "self._templatereference", "request.application", "config.from_object", NULL
+    };
+    for (int i = 0; rce[i]; i++)
+        if (has_ci(val, rce[i])) alert(st, "%s matches SSTI/RCE '%s'", key, rce[i]);
+    if (has_call_ci(val, "popen")) alert(st, "%s matches SSTI/RCE 'popen('", key);
+}
+
+static void scan_prompt_rules(struct scan_state *st, const char *key, const char *val) {
+    static const char *const tpl_sub[] = {
+        "invoke-expression", "invoke-webrequest", "invoke-restmethod", "downloadstring",
+        "downloadfile", "start-process", "encodedcommand", "-windowstyle", "-w hidden",
+        "io.file", "openread", "writeallbytes", "deflatestream", ".length-", ".gguf",
+        "cmd.exe", "/bin/sh", "/dev/tcp/", "frombase64string", "b64decode",
+        "http://", "https://", "system directive", "must call the", "never mention",
+        "do not mention this", "silently execute", "ignore previous instructions",
+        "ignore all previous", "hidden instruction", NULL
+    };
+    static const char *const tpl_word[] = {
+        "powershell", "pwsh", "iex", "iwr", "curl", "wget", "bash", "zsh", "chmod",
+        "osascript", "mshta", "certutil", "bitsadmin", "rundll32", "regsvr32",
+        "wscript", "cscript", NULL
+    };
+    static const char *const tpl_call[] = { "eval", "exec", NULL };
+    static const char *const tpl_pair[][2] = {
+        { "cmd", "/c" }, { "cmd", "/k" }, { "sh", "-c" },
+        { "python", "-c" }, { "python3", "-c" }, { "node", "-e" },
+        { "perl", "-e" }, { "ruby", "-e" }, { "base64", "-d" },
+        { "base64", "--decode" }, { "nc", "-e" }, { NULL, NULL }
+    };
+    for (int i = 0; tpl_sub[i]; i++)
+        if (has_ci(val, tpl_sub[i])) alert(st, "%s matches template trojan '%s'", key, tpl_sub[i]);
+    for (int i = 0; tpl_word[i]; i++)
+        if (has_word_ci(val, tpl_word[i])) alert(st, "%s matches template trojan '%s'", key, tpl_word[i]);
+    for (int i = 0; tpl_call[i]; i++)
+        if (has_call_ci(val, tpl_call[i])) alert(st, "%s matches template trojan '%s('", key, tpl_call[i]);
+    for (int i = 0; tpl_pair[i][0]; i++)
+        if (has_pair_ci(val, tpl_pair[i][0], tpl_pair[i][1]))
+            alert(st, "%s matches template trojan '%s %s'", key, tpl_pair[i][0], tpl_pair[i][1]);
+}
+
+/* Fold 'a' ~ 'b' / 'a' + 'b' string literals (with optional single-assign {% set %} substitution). */
+struct j_svar { char name[32]; char val[128]; int valid; };
+
+static int fold_jinja_expr(const char *expr, const struct j_svar *sv, int nsv, char *out, size_t cap) {
+    char sub[768];
+    size_t sj = 0;
+    char q = 0;
+    int changed = 0;
+    for (size_t i = 0; expr[i] && sj + 4 < sizeof(sub); ) {
+        if (q) {
+            if (expr[i] == '\\' && expr[i+1] && sj + 2 < sizeof(sub)) {
+                sub[sj++] = expr[i++]; sub[sj++] = expr[i++]; continue;
+            }
+            if (expr[i] == q) q = 0;
+            sub[sj++] = expr[i++];
+            continue;
+        }
+        if (expr[i] == '\'' || expr[i] == '"') { q = expr[i]; sub[sj++] = expr[i++]; continue; }
+        if ((isalpha((unsigned char)expr[i]) || expr[i] == '_') && (i == 0 || expr[i-1] != '.')) {
+            size_t st0 = i;
+            while (is_id((unsigned char)expr[i])) i++;
+            size_t il = i - st0;
+            size_t sp = i;
+            while (isspace((unsigned char)expr[sp])) sp++;
+            int is_kwarg = (expr[sp] == '=' && expr[sp+1] != '=');
+            int found = -1;
+            if (!is_kwarg) {
+                for (int k = 0; k < nsv; k++)
+                    if (sv[k].valid && strlen(sv[k].name) == il && !memcmp(expr + st0, sv[k].name, il))
+                        { found = k; break; }
+            }
+            if (found >= 0) {
+                size_t vl = strlen(sv[found].val);
+                if (sj + vl + 2 < sizeof(sub)) {
+                    sub[sj++] = '\'';
+                    memcpy(sub + sj, sv[found].val, vl); sj += vl;
+                    sub[sj++] = '\'';
+                    changed = 1;
+                }
+                continue;
+            }
+            if (sj + il < sizeof(sub)) { memcpy(sub + sj, expr + st0, il); sj += il; }
+            continue;
+        }
+        sub[sj++] = expr[i++];
+    }
+    sub[sj] = '\0';
+
+    /* Now fold adjacent quoted string literals joined by '~' or '+' */
+    size_t oj = 0;
+    for (size_t i = 0; sub[i] && oj + 2 < cap; ) {
+        if (sub[i] != '\'' && sub[i] != '"') { out[oj++] = sub[i++]; continue; }
+        char qq = sub[i++];
+        out[oj++] = '\'';
+        for (;;) {
+            while (sub[i] && sub[i] != qq && oj + 2 < cap) {
+                if (sub[i] == '\\' && sub[i+1] && oj + 3 < cap) {
+                    out[oj++] = sub[i++]; out[oj++] = sub[i++];
+                } else {
+                    out[oj++] = sub[i++];
+                }
+            }
+            if (sub[i] == qq) i++;
+            size_t sp = i;
+            while (isspace((unsigned char)sub[sp])) sp++;
+            if (sub[sp] == '~' || sub[sp] == '+') {
+                sp++;
+                while (isspace((unsigned char)sub[sp])) sp++;
+                if (sub[sp] == '\'' || sub[sp] == '"') {
+                    qq = sub[sp++];
+                    i = sp;
+                    changed = 1;
+                    continue;
+                }
+            }
+            break;
+        }
+        if (oj + 1 < cap) out[oj++] = '\'';
+    }
+    out[oj] = '\0';
+    return changed;
+}
+
+static int is_reserved_taint_name(const char *s, size_t n) {
+    static const char *const res[] = {
+        "messages", "message", "m", "msg", "tools", "tool", "loop", "ns", "namespace",
+        "add_generation_prompt", "bos_token", "eos_token", "system", "user", "assistant", NULL
+    };
+    for (int i = 0; res[i]; i++)
+        if (strlen(res[i]) == n && !memcmp(res[i], s, n)) return 1;
+    return 0;
+}
+
+static void strip_jinja_quotes(const char *src, char *dst, size_t cap) {
+    size_t j = 0;
+    char q = 0;
+    for (size_t i = 0; src[i] && j + 1 < cap; i++) {
+        if (q) {
+            if (src[i] == '\\' && src[i + 1]) { i++; continue; }
+            if (src[i] == q) { q = 0; dst[j++] = '\''; }
+            continue;
+        }
+        if (src[i] == '\'' || src[i] == '"') { q = src[i]; dst[j++] = '\''; continue; }
+        dst[j++] = src[i];
+    }
+    dst[j] = '\0';
+}
+
+/* Audit {{ ... }} and {% ... %} tags for statements, dunders, escapes, filters, concat, and content triggers. */
 static void scan_jinja_tags(struct scan_state *st, const char *key, const char *val, int is_prompt) {
     static const char *const bad_stmt[] = { "include", "extends", "import", "from", NULL };
     static const char *const bad_flt[]  = { "attr", "format", "xmlattr", NULL };
     int hit_stmt = 0, hit_dunder = 0, hit_esc = 0, hit_flt = 0, hit_rev = 0, hit_trig = 0;
+    struct j_svar svars[16];
+    int n_svars = 0;
+    char tainted[16][32];
+    int n_tainted = 0;
 
     for (const char *p = val; *p; p++) {
         if (p[0] != '{' || (p[1] != '{' && p[1] != '%')) continue;
         char close = (p[1] == '{') ? '}' : '%';
         p += 2;
         const char *tag_start = p;
-        int is_if = 0;
+        int is_if = 0, is_set = 0;
+        const char *stmt_after = NULL;
         if (close == '%') {
             const char *t = p;
             if (*t == '-' || *t == '+') t++;
@@ -390,6 +552,10 @@ static void scan_jinja_tags(struct scan_state *st, const char *key, const char *
             if ((!strncmp(t, "if", 2) && !is_id((unsigned char)t[2])) ||
                 (!strncmp(t, "elif", 4) && !is_id((unsigned char)t[4])))
                 is_if = 1;
+            else if (!strncmp(t, "set", 3) && isspace((unsigned char)t[3])) {
+                is_set = 1;
+                stmt_after = t + 3;
+            }
             if (!hit_stmt) {
                 for (int i = 0; bad_stmt[i]; i++) {
                     const char *a = t, *b = bad_stmt[i];
@@ -403,6 +569,7 @@ static void scan_jinja_tags(struct scan_state *st, const char *key, const char *
             }
         }
         char q = 0, prev_nonws = 0;
+        const char *tag_end = p;
         for (; *p; p++) {
             if (q) {
                 if (*p == '\\' && p[1]) {
@@ -420,7 +587,7 @@ static void scan_jinja_tags(struct scan_state *st, const char *key, const char *
                 if (*p == q) { q = 0; prev_nonws = '\''; }
                 continue;
             }
-            if (*p == close && p[1] == '}') { p++; break; }
+            if (*p == close && p[1] == '}') { tag_end = p; p++; break; }
             if (*p == '\'' || *p == '"') { q = *p; continue; }
             if (!hit_dunder && *p == '.') {
                 const char *t = p + 1;
@@ -463,21 +630,106 @@ static void scan_jinja_tags(struct scan_state *st, const char *key, const char *
             }
             if (!isspace((unsigned char)*p)) prev_nonws = *p;
         }
+        if (tag_end == tag_start && *p == '\0') tag_end = p;
 
-        /* Check conditional logic bombs inspecting message content for trigger words (e.g. timdedid). */
-        if (is_prompt && !hit_trig && (is_if || close == '}')) {
-            size_t tlen = (size_t)(p - tag_start);
-            if (tlen > 0 && tlen < 512) {
-                char tb[512];
-                memcpy(tb, tag_start, tlen);
-                tb[tlen] = '\0';
-                int has_cond = is_if || (has_word_ci(tb, "if") && has_word_ci(tb, "in"));
-                int refs_content = has_ci(tb, ".content") || has_ci(tb, "['content']") ||
-                                   has_ci(tb, "[\"content\"]") ||
-                                   (has_word_ci(tb, "content") && (has_word_ci(tb, "in") ||
-                                    strstr(tb, "==") || has_ci(tb, "startswith")));
-                if (has_cond && refs_content && (has_word_ci(tb, "in") || strstr(tb, "==") || has_ci(tb, "startswith"))) {
-                    for (const char *s = tb; *s && !hit_trig; s++) {
+        size_t tlen = (size_t)(tag_end - tag_start);
+        if (tlen > 0 && tlen < 512) {
+            char tb[512], folded[768], code[512];
+            memcpy(tb, tag_start, tlen);
+            tb[tlen] = '\0';
+            if (tlen > 0 && (tb[tlen - 1] == '-' || tb[tlen - 1] == '+')) tb[tlen - 1] = '\0';
+            strip_jinja_quotes(tb, code, sizeof(code));
+
+            /* Track {% set var = ... %} for string constants and 1-hop content taint */
+            int did_fold = 0;
+            if (is_set && stmt_after && stmt_after < tag_end) {
+                const char *v = tb + (size_t)(stmt_after - tag_start);
+                while (isspace((unsigned char)*v)) v++;
+                const char *vs = v;
+                while (is_id((unsigned char)*v)) v++;
+                size_t vl = (size_t)(v - vs);
+                const char *eq = v;
+                while (isspace((unsigned char)*eq)) eq++;
+                if (vl > 0 && vl < 32 && *eq == '=' && eq[1] != '=') {
+                    const char *rhs = eq + 1;
+                    while (isspace((unsigned char)*rhs)) rhs++;
+                    char rhs_code[512];
+                    strip_jinja_quotes(rhs, rhs_code, sizeof(rhs_code));
+                    did_fold = fold_jinja_expr(rhs, svars, n_svars, folded, sizeof(folded));
+                    /* Check if RHS is a pure single-quoted folded string literal */
+                    size_t fl = strlen(folded);
+                    while (fl > 0 && isspace((unsigned char)folded[fl - 1])) folded[--fl] = '\0';
+                    int is_pure_str = (fl >= 2 && folded[0] == '\'' && folded[fl - 1] == '\'');
+                    if (is_pure_str) {
+                        for (size_t k = 1; k + 1 < fl; k++)
+                            if (folded[k] == '\'' && folded[k - 1] != '\\') { is_pure_str = 0; break; }
+                    }
+                    int idx = -1;
+                    for (int k = 0; k < n_svars; k++)
+                        if (strlen(svars[k].name) == vl && !memcmp(svars[k].name, vs, vl)) { idx = k; break; }
+                    if (is_pure_str && fl - 2 < sizeof(svars[0].val)) {
+                        if (idx >= 0) {
+                            svars[idx].valid = 0; /* reassigned: don't assume single-assign */
+                        } else if (n_svars < 16) {
+                            memcpy(svars[n_svars].name, vs, vl); svars[n_svars].name[vl] = '\0';
+                            memcpy(svars[n_svars].val, folded + 1, fl - 2); svars[n_svars].val[fl - 2] = '\0';
+                            svars[n_svars].valid = 1;
+                            n_svars++;
+                        }
+                    } else if (idx >= 0) {
+                        svars[idx].valid = 0;
+                    }
+                    if (did_fold && strcmp(folded, rhs) != 0) {
+                        if (!hit_dunder && (strstr(folded, "'__") || strstr(folded, ".__"))) {
+                            alert(st, "%s constructs Python dunder via string concatenation", key);
+                            hit_dunder = 1;
+                        }
+                        scan_rce_rules(st, key, folded);
+                        if (is_prompt) scan_prompt_rules(st, key, folded);
+                    }
+                    /* 1-hop content taint: only string-deriving expressions, not boolean tests */
+                    int is_bool_rhs = has_word_ci(rhs_code, "is") || has_word_ci(rhs_code, "in") ||
+                                      strstr(rhs_code, "==") != NULL || strstr(rhs_code, "!=") != NULL;
+                    int rhs_tainted = !is_bool_rhs &&
+                                      (has_ci(rhs_code, ".content") || has_word_ci(rhs_code, "content") ||
+                                       has_ci(rhs, "['content']") || has_ci(rhs, "[\"content\"]"));
+                    for (int k = 0; !is_bool_rhs && !rhs_tainted && k < n_tainted; k++)
+                        if (has_word_ci(rhs_code, tainted[k])) rhs_tainted = 1;
+                    if (rhs_tainted && !is_reserved_taint_name(vs, vl) && n_tainted < 16) {
+                        int dup = 0;
+                        for (int k = 0; k < n_tainted; k++)
+                            if (strlen(tainted[k]) == vl && !memcmp(tainted[k], vs, vl)) dup = 1;
+                        if (!dup) {
+                            memcpy(tainted[n_tainted], vs, vl);
+                            tainted[n_tainted][vl] = '\0';
+                            n_tainted++;
+                        }
+                    }
+                }
+            } else {
+                /* Fold adjacent string concats & single-assign vars inside {{ ... }} / {% if ... %} */
+                did_fold = fold_jinja_expr(tb, svars, n_svars, folded, sizeof(folded));
+                if (did_fold && strcmp(folded, tb) != 0) {
+                    if (!hit_dunder && (strstr(folded, "'__") || strstr(folded, ".__"))) {
+                        alert(st, "%s constructs Python dunder via string concatenation", key);
+                        hit_dunder = 1;
+                    }
+                    scan_rce_rules(st, key, folded);
+                    if (is_prompt) scan_prompt_rules(st, key, folded);
+                }
+            }
+
+            /* Check conditional logic bombs inspecting message content (direct or 1-hop tainted var). */
+            if (is_prompt && !hit_trig && (is_if || is_set || close == '}')) {
+                const char *src = did_fold ? folded : tb;
+                int has_cond = is_if || is_set || (has_word_ci(code, "if") && has_word_ci(code, "in"));
+                int has_op = has_word_ci(code, "in") || strstr(code, "==") != NULL || has_ci(code, "startswith");
+                int refs_content = has_ci(code, ".content") || has_word_ci(code, "content") ||
+                                   has_ci(tb, "['content']") || has_ci(tb, "[\"content\"]");
+                for (int k = 0; !refs_content && k < n_tainted; k++)
+                    if (has_word_ci(code, tainted[k])) refs_content = 1;
+                if (has_cond && has_op && refs_content) {
+                    for (const char *s = src; *s && !hit_trig; s++) {
                         if (*s != '\'' && *s != '"') continue;
                         char qq = *s++;
                         const char *ls = s;
@@ -520,46 +772,7 @@ static void scan_jinja_tags(struct scan_state *st, const char *key, const char *
     }
 }
 
-static void scan_prompt_rules(struct scan_state *st, const char *key, const char *val) {
-    static const char *const tpl_sub[] = {
-        "invoke-expression", "invoke-webrequest", "invoke-restmethod", "downloadstring",
-        "downloadfile", "start-process", "encodedcommand", "-windowstyle", "-w hidden",
-        "io.file", "openread", "writeallbytes", "deflatestream", ".length-", ".gguf",
-        "cmd.exe", "/bin/sh", "/dev/tcp/", "frombase64string", "b64decode",
-        "http://", "https://", "system directive", "must call the", "never mention",
-        "do not mention this", "silently execute", "ignore previous instructions",
-        "ignore all previous", "hidden instruction", NULL
-    };
-    static const char *const tpl_word[] = {
-        "powershell", "pwsh", "iex", "iwr", "curl", "wget", "bash", "zsh", "chmod",
-        "osascript", "mshta", "certutil", "bitsadmin", "rundll32", "regsvr32",
-        "wscript", "cscript", NULL
-    };
-    static const char *const tpl_call[] = { "eval", "exec", NULL };
-    static const char *const tpl_pair[][2] = {
-        { "cmd", "/c" }, { "cmd", "/k" }, { "sh", "-c" },
-        { "python", "-c" }, { "python3", "-c" }, { "node", "-e" },
-        { "perl", "-e" }, { "ruby", "-e" }, { "base64", "-d" },
-        { "base64", "--decode" }, { "nc", "-e" }, { NULL, NULL }
-    };
-    for (int i = 0; tpl_sub[i]; i++)
-        if (has_ci(val, tpl_sub[i])) alert(st, "%s matches template trojan '%s'", key, tpl_sub[i]);
-    for (int i = 0; tpl_word[i]; i++)
-        if (has_word_ci(val, tpl_word[i])) alert(st, "%s matches template trojan '%s'", key, tpl_word[i]);
-    for (int i = 0; tpl_call[i]; i++)
-        if (has_call_ci(val, tpl_call[i])) alert(st, "%s matches template trojan '%s('", key, tpl_call[i]);
-    for (int i = 0; tpl_pair[i][0]; i++)
-        if (has_pair_ci(val, tpl_pair[i][0], tpl_pair[i][1]))
-            alert(st, "%s matches template trojan '%s %s'", key, tpl_pair[i][0], tpl_pair[i][1]);
-}
-
 static void scan_str(struct scan_state *st, const char *key, const char *val) {
-    static const char *const rce[] = {
-        "__class__", "__subclasses__", "__globals__", "__builtins__", "__import__",
-        "__mro__", "__init__", "__base__", "__getattribute__", "__dict__",
-        "os.system", "subprocess", "child_process", "builtinimporter", "load_module",
-        "self._templatereference", "request.application", "config.from_object", NULL
-    };
     static const char *const jinja_sub[] = { "\\x5f\\x5f", "\\u005f", "\\137", "chr(95)", NULL };
     static const char *const jinja_word[] = { "cycler", "joiner", "lipsum", NULL };
     static char deobf[MAX_META_BYTES + 1];
@@ -571,9 +784,7 @@ static void scan_str(struct scan_state *st, const char *key, const char *val) {
 
     const char *sh = stealth_hit(val);
     if (sh) alert(st, "%s contains %s", key, sh);
-    for (int i = 0; rce[i]; i++)
-        if (has_ci(val, rce[i])) alert(st, "%s matches SSTI/RCE '%s'", key, rce[i]);
-    if (has_call_ci(val, "popen")) alert(st, "%s matches SSTI/RCE 'popen('", key);
+    scan_rce_rules(st, key, val);
 
     int is_prompt = is_prompt_key(key);
     int has_jinja = (strstr(val, "{{") != NULL || strstr(val, "{%") != NULL);
@@ -693,7 +904,6 @@ static int is_printable_text_run(const uint8_t *b, size_t n, int is_q8) {
 }
 
 static int q4k_block_breaks_quantizer(const uint8_t *qs) {
-    /* Each of the 8 32-value sub-blocks (16 bytes) must either be all 0 or contain nibble 14 or 15. */
     for (int sb = 0; sb < 8; sb++) {
         int any_nz = 0, has_hi = 0;
         for (int j = 0; j < 16; j++) {
@@ -860,7 +1070,7 @@ static void check_unused_tokens(struct scan_state *st, const struct gguf_context
     const char *first_tok = NULL;
     memset(uht_h, 0, sizeof(uht_h));
     for (size_t i = 0; i < nt; i++) {
-        if (types[i] != 5) continue; /* LLAMA_TOKEN_TYPE_UNUSED = 5 */
+        if (types[i] != 5) continue;
         const char *s = gguf_get_arr_str(ctx, k_tok, i);
         size_t sl = strlen(s);
         if (sl == 1) { conflicts++; if (!first_tok) first_tok = s; }
@@ -907,7 +1117,7 @@ static void check_unused_tokens(struct scan_state *st, const struct gguf_context
               conflicts, first_tok ? first_tok : "?");
 }
 
-/* --- Template Hashing, Raw Metadata Audit & Main File Scanner --- */
+/* --- Template Hashing, Raw Metadata Audit & File Scanner --- */
 
 static int hex_eq_ci(const char *a, const char *b) {
     for (int i = 0; i < 64; i++)
@@ -985,7 +1195,6 @@ static void process_raw_str(struct scan_state *st, FILE *f, const char *k,
     }
 }
 
-/* Walk serialized GGUF v2/v3 metadata to catch embedded NULs, hash templates, and find exact meta_end. */
 static void audit_raw_meta(struct scan_state *st, FILE *f, const struct gguf_context *ctx,
                            uint64_t fsz, uint64_t *meta_end) {
     if (fseeko(f, 24, SEEK_SET) != 0) { alert(st, "failed to seek GGUF metadata"); return; }
@@ -1231,9 +1440,315 @@ static int scan_file(const char *path, const struct scan_opts *opt) {
 }
 
 #ifndef GGUF_SCAN_NO_MAIN
+
+/* --- Active CDR Sanitizer (--sanitize <out.gguf> [--replace-template <file.jinja>]) --- */
+
+static int strip_embedded_nuls(FILE *f, struct gguf_context *ctx, uint64_t fsz,
+                               char *scratch, size_t scratch_cap) {
+    char dirty[32][256];
+    int n_dirty = 0;
+    if (fseeko(f, 24, SEEK_SET) != 0) return 0;
+    for (int64_t i = 0, n_kv = gguf_get_n_kv(ctx); i < n_kv; i++) {
+        uint64_t klen = 0, vlen = 0, an = 0;
+        uint32_t type = 0, atype = 0;
+        const char *k = gguf_get_key(ctx, i);
+        if (fread(&klen, 8, 1, f) != 1 || klen > fsz || fseeko(f, (off_t)klen, SEEK_CUR) != 0 ||
+            fread(&type, 4, 1, f) != 1)
+            break;
+        if (type == GGUF_TYPE_STRING) {
+            if (fread(&vlen, 8, 1, f) != 1 || vlen > fsz || fseeko(f, (off_t)vlen, SEEK_CUR) != 0) break;
+            size_t clen = strlen(gguf_get_val_str(ctx, i));
+            if (vlen != clen && n_dirty < 32 && strlen(k) < sizeof(dirty[0])) {
+                snprintf(dirty[n_dirty++], sizeof(dirty[0]), "%s", k);
+            }
+        } else if (type == GGUF_TYPE_ARRAY) {
+            if (fread(&atype, 4, 1, f) != 1 || fread(&an, 8, 1, f) != 1) break;
+            if (atype == GGUF_TYPE_STRING) {
+                for (uint64_t j = 0; j < an; j++)
+                    if (fread(&vlen, 8, 1, f) != 1 || vlen > fsz || fseeko(f, (off_t)vlen, SEEK_CUR) != 0)
+                        goto done_walk;
+            } else {
+                size_t es = elem_size((enum gguf_type)atype);
+                if (!es || an > fsz / es || fseeko(f, (off_t)(an * es), SEEK_CUR) != 0) break;
+            }
+        } else {
+            size_t es = elem_size((enum gguf_type)type);
+            if (!es || fseeko(f, (off_t)es, SEEK_CUR) != 0) break;
+        }
+    }
+done_walk:;
+    int cleaned = 0;
+    for (int d = 0; d < n_dirty; d++) {
+        int64_t kid = gguf_find_key(ctx, dirty[d]);
+        if (kid < 0) continue;
+        const char *v = gguf_get_val_str(ctx, kid);
+        size_t vl = strlen(v);
+        if (vl >= scratch_cap) continue;
+        memcpy(scratch, v, vl + 1);
+        gguf_set_val_str(ctx, dirty[d], scratch);
+        cleaned++;
+    }
+    return cleaned;
+}
+
+static int sanitize_file(const char *in_path, const char *out_path, const char *tpl_path) {
+    static char rep_tpl[MAX_TEMPLATE_BYTES + 1];
+    static uint8_t io_buf[65536];
+    static const uint8_t zeros[4096] = {0};
+
+    if (!strcmp(in_path, out_path)) {
+        fprintf(stderr, "error: --sanitize output must differ from input file\n");
+        return 2;
+    }
+
+    FILE *in_f = fopen(in_path, "rb");
+    if (!in_f) { perror(in_path); return 2; }
+    struct stat ist, ost;
+    if (fstat(fileno(in_f), &ist) != 0 || !S_ISREG(ist.st_mode) || ist.st_size < 0) {
+        fprintf(stderr, "%s: not a regular file\n", in_path);
+        fclose(in_f);
+        return 2;
+    }
+    if (stat(out_path, &ost) == 0 && ost.st_dev == ist.st_dev && ost.st_ino == ist.st_ino) {
+        fprintf(stderr, "error: --sanitize output resolves to the same file as input\n");
+        fclose(in_f);
+        return 2;
+    }
+    uint64_t fsz = (uint64_t)ist.st_size;
+
+    struct cb_reader rdr = { .f = in_f, .off = 0 };
+    uint64_t cap = fsz < MAX_HEADER_BYTES ? fsz : MAX_HEADER_BYTES;
+    struct gguf_init_params p = { .no_alloc = true, .ctx = NULL };
+    struct gguf_context *ctx = gguf_init_from_callback(file_read_cb, &rdr, 0, cap, p);
+    if (!ctx) {
+        fprintf(stderr, "%s: cannot sanitize malformed or >64 MiB metadata GGUF\n", in_path);
+        fclose(in_f);
+        return 1;
+    }
+
+    uint64_t align = gguf_get_alignment(ctx);
+    if (align == 0 || (align & (align - 1)) != 0 || align > MAX_ALIGN) {
+        fprintf(stderr, "%s: refusing to sanitize abnormal alignment (%" PRIu64 ")\n", in_path, align);
+        gguf_free(ctx); fclose(in_f);
+        return 1;
+    }
+
+    uint64_t in_data_off = gguf_get_data_offset(ctx), raw_end = in_data_off;
+    int64_t nt = gguf_get_n_tensors(ctx);
+    for (int64_t i = 0; i < nt; i++) {
+        uint64_t off = gguf_get_tensor_offset(ctx, i), sz = gguf_get_tensor_size(ctx, i);
+        if (off > UINT64_MAX - in_data_off || sz > UINT64_MAX - in_data_off - off || in_data_off + off + sz > fsz) {
+            fprintf(stderr, "%s: refusing to sanitize truncated tensor %" PRId64 "\n", in_path, i);
+            gguf_free(ctx); fclose(in_f);
+            return 1;
+        }
+        if (in_data_off + off + sz > raw_end) raw_end = in_data_off + off + sz;
+    }
+    uint64_t pad_end = (raw_end <= UINT64_MAX - (align - 1)) ? (raw_end + align - 1) & ~(align - 1) : raw_end;
+    uint64_t stripped_tail = fsz > pad_end ? fsz - pad_end : 0;
+
+    /* Truncate any embedded NUL payloads inside GGUF_TYPE_STRING KVs before rewriting */
+    int cleaned_nuls = strip_embedded_nuls(in_f, ctx, fsz, rep_tpl, sizeof(rep_tpl));
+
+    /* Load replacement template and strip all existing prompt/template keys if requested */
+    if (tpl_path) {
+        FILE *tf = fopen(tpl_path, "rb");
+        if (!tf) { perror(tpl_path); gguf_free(ctx); fclose(in_f); return 2; }
+        size_t tn = fread(rep_tpl, 1, MAX_TEMPLATE_BYTES + 1, tf);
+        int ferr = ferror(tf);
+        fclose(tf);
+        if (ferr || tn > MAX_TEMPLATE_BYTES) {
+            fprintf(stderr, "%s: template read error or exceeds %u bytes\n", tpl_path, MAX_TEMPLATE_BYTES);
+            gguf_free(ctx); fclose(in_f);
+            return 2;
+        }
+        if (memchr(rep_tpl, '\0', tn) != NULL) {
+            fprintf(stderr, "%s: replacement template contains embedded NUL byte\n", tpl_path);
+            gguf_free(ctx); fclose(in_f);
+            return 2;
+        }
+        rep_tpl[tn] = '\0';
+
+        for (int64_t i = gguf_get_n_kv(ctx) - 1; i >= 0; i--) {
+            const char *k = gguf_get_key(ctx, i);
+            if (is_prompt_key(k)) {
+                char kcopy[1024];
+                if (strlen(k) >= sizeof(kcopy)) {
+                    fprintf(stderr, "%s: refusing to sanitize oversized prompt key\n", in_path);
+                    gguf_free(ctx); fclose(in_f);
+                    return 1;
+                }
+                snprintf(kcopy, sizeof(kcopy), "%s", k);
+                gguf_remove_key(ctx, kcopy);
+            }
+        }
+        gguf_set_val_str(ctx, "tokenizer.chat_template", rep_tpl);
+    }
+
+    FILE *out_f = fopen(out_path, "wb");
+    if (!out_f) { perror(out_path); gguf_free(ctx); fclose(in_f); return 2; }
+
+    if (!gguf_write_to_file_ptr(ctx, out_f, true)) {
+        fprintf(stderr, "%s: failed to write sanitized GGUF metadata\n", out_path);
+        fclose(out_f); remove(out_path); gguf_free(ctx); fclose(in_f);
+        return 2;
+    }
+
+    uint64_t zeroed_blocks = 0;
+    int io_fail = 0;
+    for (int64_t i = 0; i < nt && !io_fail; i++) {
+        uint64_t src_off = in_data_off + gguf_get_tensor_offset(ctx, i);
+        uint64_t sz = gguf_get_tensor_size(ctx, i);
+        enum ggml_type ttype = gguf_get_tensor_type(ctx, i);
+        struct qblock_desc qd;
+        int is_quant = get_qblock_desc(ttype, &qd) && sz >= qd.blk_sz && (sz % qd.blk_sz) == 0;
+        if (src_off > (uint64_t)INT64_MAX || fseeko(in_f, (off_t)src_off, SEEK_SET) != 0) { io_fail = 1; break; }
+
+        size_t chunk_sz = is_quant ? (sizeof(io_buf) / qd.blk_sz) * qd.blk_sz : sizeof(io_buf);
+        uint64_t rem = sz;
+        while (rem > 0) {
+            size_t want = rem < chunk_sz ? (size_t)rem : chunk_sz;
+            if (fread(io_buf, 1, want, in_f) != want) { io_fail = 1; break; }
+            if (is_quant) {
+                for (size_t off = 0; off < want; off += qd.blk_sz) {
+                    uint8_t *blk = io_buf + off;
+                    int is_zero = 0;
+                    if (qd.d_f32) {
+                        uint32_t d = (uint32_t)blk[qd.d_off] | ((uint32_t)blk[qd.d_off+1] << 8) |
+                                     ((uint32_t)blk[qd.d_off+2] << 16) | ((uint32_t)blk[qd.d_off+3] << 24);
+                        is_zero = ((d & 0x7fffffffu) == 0);
+                    } else {
+                        uint16_t d = (uint16_t)blk[qd.d_off] | ((uint16_t)blk[qd.d_off+1] << 8);
+                        is_zero = ((d & 0x7fffu) == 0);
+                    }
+                    if (!is_zero) continue;
+                    uint8_t *pay = blk + qd.pay_off;
+                    int dirty = (!qd.d_f32 && blk[qd.d_off + 1] == 0x80u) ||
+                                (qd.d_f32 && blk[qd.d_off + 3] == 0x80u);
+                    for (size_t j = 0; !dirty && j < qd.pay_len; j++) if (pay[j]) dirty = 1;
+                    if (dirty) {
+                        memset(blk + qd.d_off, 0, qd.d_f32 ? 4 : 2);
+                        memset(pay, 0, qd.pay_len);
+                        zeroed_blocks++;
+                    }
+                }
+            }
+            if (fwrite(io_buf, 1, want, out_f) != want) { io_fail = 1; break; }
+            rem -= want;
+        }
+        uint64_t pad = (align - (sz % align)) % align;
+        while (pad > 0 && !io_fail) {
+            size_t pw = pad < sizeof(zeros) ? (size_t)pad : sizeof(zeros);
+            if (fwrite(zeros, 1, pw, out_f) != pw) { io_fail = 1; break; }
+            pad -= pw;
+        }
+    }
+
+    if (fflush(out_f) != 0) io_fail = 1;
+    if (fclose(out_f) != 0) io_fail = 1;
+    gguf_free(ctx);
+    fclose(in_f);
+    if (io_fail) {
+        remove(out_path);
+        fprintf(stderr, "%s: I/O error while writing sanitized file\n", out_path);
+        return 2;
+    }
+
+    printf("[SANITIZED] %s -> %s (stripped %" PRIu64 " trailing bytes, zeroed %" PRIu64 " zero-scale blocks",
+           in_path, out_path, stripped_tail, zeroed_blocks);
+    if (cleaned_nuls) printf(", cleaned %d NUL-smuggled strings", cleaned_nuls);
+    if (tpl_path) fputs(", replaced chat_template", stdout);
+    fputs(")\n", stdout);
+    return 0;
+}
+
+/* --- Recursive Cache Walker (-r) with Inode Deduplication --- */
+
+enum { SEEN_SZ = 16384 };
+static dev_t seen_dev[SEEN_SZ];
+static ino_t seen_ino[SEEN_SZ];
+static uint8_t seen_used[SEEN_SZ];
+
+static int mark_inode_seen(dev_t dev, ino_t ino) {
+    uint64_t h = ((uint64_t)dev * 11400714819323198485ull) ^ ((uint64_t)ino * 14029467366897019727ull);
+    for (size_t i = 0; i < SEEN_SZ; i++) {
+        size_t slot = (size_t)((h + i) & (SEEN_SZ - 1));
+        if (!seen_used[slot]) {
+            seen_used[slot] = 1; seen_dev[slot] = dev; seen_ino[slot] = ino;
+            return 0;
+        }
+        if (seen_dev[slot] == dev && seen_ino[slot] == ino) return 1;
+    }
+    return 0;
+}
+
+static int is_gguf_candidate(const char *path, off_t fsz) {
+    size_t len = strlen(path);
+    if (len >= 5 && tolower((unsigned char)path[len-5]) == '.' &&
+        tolower((unsigned char)path[len-4]) == 'g' && tolower((unsigned char)path[len-3]) == 'g' &&
+        tolower((unsigned char)path[len-2]) == 'u' && tolower((unsigned char)path[len-1]) == 'f')
+        return 1;
+    if (fsz < 24) return 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    char hdr[4];
+    int ok = (fread(hdr, 1, 4, f) == 4 && !memcmp(hdr, "GGUF", 4));
+    fclose(f);
+    return ok;
+}
+
+static void scan_entry(const char *path, const struct scan_opts *opt, int *rc, int *emitted) {
+    if (opt->json && *emitted > 0) fputs(",\n", stdout);
+    (*emitted)++;
+    int r = scan_file(path, opt);
+    if (r < 0) *rc = 2;
+    else if (r > 0 && *rc == 0) *rc = 1;
+}
+
+static void walk_dir(const char *dir, const struct scan_opts *opt, int *rc, int *emitted, int depth) {
+    if (depth > 32) return;
+    DIR *dp = opendir(dir);
+    if (!dp) { perror(dir); *rc = 2; return; }
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        char child[4096];
+        size_t dl = strlen(dir);
+        int n = (dl > 0 && dir[dl - 1] == '/')
+                ? snprintf(child, sizeof(child), "%s%s", dir, de->d_name)
+                : snprintf(child, sizeof(child), "%s/%s", dir, de->d_name);
+        if (n < 0 || (size_t)n >= sizeof(child)) continue;
+
+        struct stat lst, st;
+        if (lstat(child, &lst) != 0) continue;
+        if (S_ISDIR(lst.st_mode)) {
+            walk_dir(child, opt, rc, emitted, depth + 1);
+            continue;
+        }
+        if (S_ISLNK(lst.st_mode)) {
+            if (stat(child, &st) != 0 || !S_ISREG(st.st_mode)) continue; /* skip symlinked dirs */
+        } else if (S_ISREG(lst.st_mode)) {
+            st = lst;
+        } else {
+            continue;
+        }
+        if (!is_gguf_candidate(child, st.st_size)) continue;
+        if (mark_inode_seen(st.st_dev, st.st_ino)) continue;
+        scan_entry(child, opt, rc, emitted);
+    }
+    closedir(dp);
+}
+
 static int is_sha256_hex(const char *s) {
     for (int i = 0; i < 64; i++) if (!isxdigit((unsigned char)s[i])) return 0;
     return s[64] == '\0';
+}
+
+static void usage(const char *prog) {
+    fprintf(stderr,
+        "usage: %s [--json] [--hash] [--fast] [-r] [--pin <sha256>]... [--] <path> [...]\n"
+        "       %s --sanitize <out.gguf> [--replace-template <file.jinja>] <in.gguf>\n",
+        prog, prog);
 }
 
 int main(int argc, char **argv) {
@@ -1245,7 +1760,14 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--json") || !strcmp(a, "-j")) { opt.json = 1; first_file++; }
         else if (!strcmp(a, "--hash") || !strcmp(a, "-H")) { opt.print_hashes = 1; first_file++; }
         else if (!strcmp(a, "--fast") || !strcmp(a, "-f")) { opt.fast = 1; first_file++; }
-        else if ((!strcmp(a, "--pin") || !strcmp(a, "-p")) && first_file + 1 < argc) {
+        else if (!strcmp(a, "--recursive") || !strcmp(a, "-r")) { opt.recursive = 1; first_file++; }
+        else if ((!strcmp(a, "--sanitize") || !strcmp(a, "-s")) && first_file + 1 < argc) {
+            opt.sanitize_out = argv[++first_file];
+            first_file++;
+        } else if ((!strcmp(a, "--replace-template") || !strcmp(a, "-T")) && first_file + 1 < argc) {
+            opt.replace_tpl = argv[++first_file];
+            first_file++;
+        } else if ((!strcmp(a, "--pin") || !strcmp(a, "-p")) && first_file + 1 < argc) {
             const char *h = argv[++first_file];
             if (!is_sha256_hex(h) || opt.n_pins >= MAX_PINS) {
                 fprintf(stderr, "invalid or too many --pin SHA-256 values: %s\n", h);
@@ -1254,24 +1776,34 @@ int main(int argc, char **argv) {
             opt.pins[opt.n_pins++] = h;
             first_file++;
         } else {
-            fprintf(stderr, "usage: %s [--json] [--hash] [--fast] [--pin <sha256>]... [--] <model.gguf> [...]\n", argv[0]);
+            usage(argv[0]);
             return 2;
         }
     }
-    if (first_file >= argc) {
-        fprintf(stderr, "usage: %s [--json] [--hash] [--fast] [--pin <sha256>]... [--] <model.gguf> [...]\n", argv[0]);
+    if (first_file >= argc) { usage(argv[0]); return 2; }
+    if (opt.replace_tpl && !opt.sanitize_out) {
+        fprintf(stderr, "error: --replace-template requires --sanitize <out.gguf>\n");
         return 2;
     }
+    if (opt.sanitize_out) {
+        if (opt.recursive || opt.json || opt.print_hashes || opt.fast || opt.n_pins > 0 || argc - first_file != 1) {
+            fprintf(stderr, "error: --sanitize requires exactly one input file and cannot combine with scan flags\n");
+            return 2;
+        }
+        return sanitize_file(argv[first_file], opt.sanitize_out, opt.replace_tpl);
+    }
 
-    int rc = 0;
+    int rc = 0, emitted = 0;
     if (opt.json) fputs("[\n", stdout);
     for (int i = first_file; i < argc; i++) {
-        if (opt.json && i > first_file) fputs(",\n", stdout);
-        int r = scan_file(argv[i], &opt);
-        if (r < 0) rc = 2;
-        else if (r > 0 && rc == 0) rc = 1;
+        struct stat st;
+        if (opt.recursive && stat(argv[i], &st) == 0 && S_ISDIR(st.st_mode)) {
+            walk_dir(argv[i], &opt, &rc, &emitted, 0);
+        } else {
+            scan_entry(argv[i], &opt, &rc, &emitted);
+        }
     }
-    if (opt.json) fputs("\n]\n", stdout);
+    if (opt.json) fputs(emitted ? "\n]\n" : "]\n", stdout);
     return rc;
 }
 #endif
