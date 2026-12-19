@@ -1061,7 +1061,7 @@ int main(int argc, char **argv) {
         run_case(bin, "sanitize_input_alerts", p_dirty, 1, "embedded NUL byte", "trailing bytes");
 
         /* Run active CDR sanitizer (4 dirty zero-scale blocks: MZ, e_lfanew, PE\0\0, and -0.0 block) */
-        char cmd[1600];
+        char cmd[2560];
         snprintf(cmd, sizeof(cmd), "'%s' --sanitize '%s' --replace-template '%s' '%s' 2>&1",
                  bin, p_clean_out, p_tpl, p_dirty);
         run_cmd("sanitize_full_cdr_run", cmd, 0,

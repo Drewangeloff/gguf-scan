@@ -425,12 +425,15 @@ struct j_svar { char name[32]; char val[128]; int valid; };
 
 static int fold_jinja_expr(const char *expr, const struct j_svar *sv, int nsv, char *out, size_t cap) {
     char sub[768];
+    const size_t slim = sizeof(sub) - 4;
+    if (cap < 4) { if (cap > 0) out[0] = '\0'; return 0; }
+    const size_t olim = cap - 4;
     size_t sj = 0;
     char q = 0;
     int changed = 0;
-    for (size_t i = 0; expr[i] && sj + 4 < sizeof(sub); ) {
+    for (size_t i = 0; expr[i] && sj < slim; ) {
         if (q) {
-            if (expr[i] == '\\' && expr[i+1] && sj + 2 < sizeof(sub)) {
+            if (expr[i] == '\\' && expr[i+1]) {
                 sub[sj++] = expr[i++]; sub[sj++] = expr[i++]; continue;
             }
             if (expr[i] == q) q = 0;
@@ -453,7 +456,7 @@ static int fold_jinja_expr(const char *expr, const struct j_svar *sv, int nsv, c
             }
             if (found >= 0) {
                 size_t vl = strlen(sv[found].val);
-                if (sj + vl + 2 < sizeof(sub)) {
+                if (vl < slim - sj) {
                     sub[sj++] = '\'';
                     memcpy(sub + sj, sv[found].val, vl); sj += vl;
                     sub[sj++] = '\'';
@@ -461,7 +464,7 @@ static int fold_jinja_expr(const char *expr, const struct j_svar *sv, int nsv, c
                 }
                 continue;
             }
-            if (sj + il < sizeof(sub)) { memcpy(sub + sj, expr + st0, il); sj += il; }
+            if (il < slim - sj) { memcpy(sub + sj, expr + st0, il); sj += il; }
             continue;
         }
         sub[sj++] = expr[i++];
@@ -470,13 +473,13 @@ static int fold_jinja_expr(const char *expr, const struct j_svar *sv, int nsv, c
 
     /* Now fold adjacent quoted string literals joined by '~' or '+' */
     size_t oj = 0;
-    for (size_t i = 0; sub[i] && oj + 2 < cap; ) {
+    for (size_t i = 0; sub[i] && oj < olim; ) {
         if (sub[i] != '\'' && sub[i] != '"') { out[oj++] = sub[i++]; continue; }
         char qq = sub[i++];
         out[oj++] = '\'';
         for (;;) {
-            while (sub[i] && sub[i] != qq && oj + 2 < cap) {
-                if (sub[i] == '\\' && sub[i+1] && oj + 3 < cap) {
+            while (sub[i] && sub[i] != qq && oj < olim) {
+                if (sub[i] == '\\' && sub[i+1]) {
                     out[oj++] = sub[i++]; out[oj++] = sub[i++];
                 } else {
                     out[oj++] = sub[i++];
@@ -497,7 +500,7 @@ static int fold_jinja_expr(const char *expr, const struct j_svar *sv, int nsv, c
             }
             break;
         }
-        if (oj + 1 < cap) out[oj++] = '\'';
+        if (oj < cap - 1) out[oj++] = '\'';
     }
     out[oj] = '\0';
     return changed;
