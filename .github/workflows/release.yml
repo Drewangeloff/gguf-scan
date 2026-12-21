@@ -1,0 +1,100 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+            cc: gcc
+            cxx: g++
+            cxxlib: -lstdc++
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+            cc: gcc
+            cxx: g++
+            cxxlib: -lstdc++
+          - os: macos-latest
+            target: darwin-arm64
+            cc: clang
+            cxx: clang++
+            cxxlib: -lc++
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build static ggml v1.3.0 libggml-base.a
+        run: |
+          mkdir -p _ggml
+          curl -fsSL https://github.com/ggml-org/ggml/archive/refs/tags/v1.3.0.tar.gz | tar -xz -C _ggml
+          cd _ggml/ggml-1.3.0
+          mkdir -p build/include build/lib
+          cp include/*.h build/include/
+          cat > build/ggml-version.h << 'EOF'
+          #define GGML_VERSION_MAJOR 1
+          #define GGML_VERSION_MINOR 3
+          #define GGML_VERSION_PATCH 0
+          #define GGML_VERSION "1.3.0"
+          #define GGML_COMMIT  "v1.3.0"
+          EOF
+          for f in src/ggml.c src/ggml-alloc.c src/ggml-quants.c; do
+            ${{ matrix.cc }} -std=gnu11 -D_GNU_SOURCE -O2 -Iinclude -Isrc -Ibuild -c "$f" -o "build/$(basename "$f").o"
+          done
+          for f in src/ggml.cpp src/ggml-backend.cpp src/ggml-backend-meta.cpp src/ggml-opt.cpp src/ggml-threading.cpp src/gguf.cpp; do
+            ${{ matrix.cxx }} -std=c++17 -O2 -Iinclude -Isrc -Ibuild -c "$f" -o "build/$(basename "$f").o"
+          done
+          ar rcs build/lib/libggml-base.a build/*.o
+
+      - name: Build, test, and package release archive
+        run: |
+          GGML_PREFIX="$PWD/_ggml/ggml-1.3.0/build"
+          TAG="${GITHUB_REF_NAME:-dev}"
+          VER="${TAG#v}"
+          make CC=${{ matrix.cc }} GGML_PREFIX="$GGML_PREFIX" \
+            CFLAGS="-std=c11 -O2 -Wall -Wextra -Werror -pedantic -DGGUF_SCAN_VERSION=\\\"$VER\\\"" \
+            LDLIBS="-lggml-base ${{ matrix.cxxlib }} -lm -lpthread" test
+          ./gguf_scan --version
+          STAGE="gguf-scan-${TAG}-${{ matrix.target }}"
+          mkdir -p "dist/$STAGE"
+          cp gguf_scan README.md LICENSE "dist/$STAGE/"
+          tar -C dist -czf "dist/${STAGE}.tar.gz" "$STAGE"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: gguf-scan-${{ matrix.target }}
+          path: dist/*.tar.gz
+
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt and create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd dist
+          sha256sum gguf-scan-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release create "${GITHUB_REF_NAME}" \
+            gguf-scan-*.tar.gz SHA256SUMS.txt \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "gguf-scan ${GITHUB_REF_NAME}" \
+            --generate-notes

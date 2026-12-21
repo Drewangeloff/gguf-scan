@@ -5,6 +5,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -12,15 +13,20 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include "gguf.h"
+
+#ifndef GGUF_SCAN_VERSION
+#define GGUF_SCAN_VERSION  "1.0.0"
+#endif
 
 #define MAX_ALIGN          4096u
 #define MAX_META_BYTES     65536u
 #define MAX_TEMPLATE_BYTES (512u * 1024u)
 #define MAX_HEADER_BYTES   (64ull * 1024u * 1024u)
 #define MAX_TOKEN_LEN      4096u
-#define MAX_PINS           32
+#define MAX_PINS           256
 #define MAX_HASHES         16
 
 struct scan_opts {
@@ -28,6 +34,7 @@ struct scan_opts {
     int print_hashes;
     int fast;      /* --fast: skip quantized weight zero-scale scan */
     int recursive; /* -r: walk directories, detect GGUF magic (Ollama/HF/LM Studio) */
+    int quiet;     /* -q: suppress [OK] lines */
     int n_pins;
     const char *pins[MAX_PINS];
     const char *sanitize_out;
@@ -154,7 +161,7 @@ static void json_str(const char *s) {
     putchar('"');
 }
 
-static int alert(struct scan_state *st, const char *fmt, ...) {
+static int alert(struct scan_state *st, const char *cat, const char *fmt, ...) {
     char msg[512];
     va_list ap;
     va_start(ap, fmt);
@@ -162,7 +169,11 @@ static int alert(struct scan_state *st, const char *fmt, ...) {
     va_end(ap);
     if (st->opt->json) {
         if (st->alerts > 0) putchar(',');
+        fputs("{\"category\":", stdout);
+        json_str(cat);
+        fputs(",\"message\":", stdout);
         json_str(msg);
+        putchar('}');
     } else {
         printf("[ALERT] %s: %s\n", st->path, msg);
     }
@@ -383,8 +394,8 @@ static void scan_rce_rules(struct scan_state *st, const char *key, const char *v
         "self._templatereference", "request.application", "config.from_object", NULL
     };
     for (int i = 0; rce[i]; i++)
-        if (has_ci(val, rce[i])) alert(st, "%s matches SSTI/RCE '%s'", key, rce[i]);
-    if (has_call_ci(val, "popen")) alert(st, "%s matches SSTI/RCE 'popen('", key);
+        if (has_ci(val, rce[i])) alert(st, "template", "%s matches SSTI/RCE '%s'", key, rce[i]);
+    if (has_call_ci(val, "popen")) alert(st, "template", "%s matches SSTI/RCE 'popen('", key);
 }
 
 static void scan_prompt_rules(struct scan_state *st, const char *key, const char *val) {
@@ -410,14 +421,14 @@ static void scan_prompt_rules(struct scan_state *st, const char *key, const char
         { "base64", "--decode" }, { "nc", "-e" }, { NULL, NULL }
     };
     for (int i = 0; tpl_sub[i]; i++)
-        if (has_ci(val, tpl_sub[i])) alert(st, "%s matches template trojan '%s'", key, tpl_sub[i]);
+        if (has_ci(val, tpl_sub[i])) alert(st, "template", "%s matches template trojan '%s'", key, tpl_sub[i]);
     for (int i = 0; tpl_word[i]; i++)
-        if (has_word_ci(val, tpl_word[i])) alert(st, "%s matches template trojan '%s'", key, tpl_word[i]);
+        if (has_word_ci(val, tpl_word[i])) alert(st, "template", "%s matches template trojan '%s'", key, tpl_word[i]);
     for (int i = 0; tpl_call[i]; i++)
-        if (has_call_ci(val, tpl_call[i])) alert(st, "%s matches template trojan '%s('", key, tpl_call[i]);
+        if (has_call_ci(val, tpl_call[i])) alert(st, "template", "%s matches template trojan '%s('", key, tpl_call[i]);
     for (int i = 0; tpl_pair[i][0]; i++)
         if (has_pair_ci(val, tpl_pair[i][0], tpl_pair[i][1]))
-            alert(st, "%s matches template trojan '%s %s'", key, tpl_pair[i][0], tpl_pair[i][1]);
+            alert(st, "template", "%s matches template trojan '%s %s'", key, tpl_pair[i][0], tpl_pair[i][1]);
 }
 
 /* Fold 'a' ~ 'b' / 'a' + 'b' string literals (with optional single-assign {% set %} substitution). */
@@ -564,7 +575,7 @@ static void scan_jinja_tags(struct scan_state *st, const char *key, const char *
                     const char *a = t, *b = bad_stmt[i];
                     while (*b && tolower((unsigned char)*a) == tolower((unsigned char)*b)) a++, b++;
                     if (!*b && !is_id((unsigned char)*a)) {
-                        alert(st, "%s uses dangerous Jinja statement '{%% %s ... %%}'", key, bad_stmt[i]);
+                        alert(st, "template", "%s uses dangerous Jinja statement '{%% %s ... %%}'", key, bad_stmt[i]);
                         hit_stmt = 1;
                         break;
                     }
@@ -581,7 +592,7 @@ static void scan_jinja_tags(struct scan_state *st, const char *key, const char *
                                       isxdigit((unsigned char)p[4]) && isxdigit((unsigned char)p[5])) ||
                                      (p[1] >= '0' && p[1] <= '3' && p[2] >= '0' && p[2] <= '7' &&
                                       p[3] >= '0' && p[3] <= '7'))) {
-                        alert(st, "%s contains obfuscated escape inside Jinja tag", key);
+                        alert(st, "template", "%s contains obfuscated escape inside Jinja tag", key);
                         hit_esc = 1;
                     }
                     p++;
@@ -596,7 +607,7 @@ static void scan_jinja_tags(struct scan_state *st, const char *key, const char *
                 const char *t = p + 1;
                 while (isspace((unsigned char)*t)) t++;
                 if (t[0] == '_' && t[1] == '_') {
-                    alert(st, "%s accesses Python dunder attribute inside Jinja tag", key);
+                    alert(st, "template", "%s accesses Python dunder attribute inside Jinja tag", key);
                     hit_dunder = 1;
                 }
             }
@@ -604,7 +615,7 @@ static void scan_jinja_tags(struct scan_state *st, const char *key, const char *
                 const char *t = p + 1;
                 while (isspace((unsigned char)*t)) t++;
                 if ((*t == '\'' || *t == '"') && t[1] == '_' && t[2] == '_') {
-                    alert(st, "%s indexes Python dunder key inside Jinja tag", key);
+                    alert(st, "template", "%s indexes Python dunder key inside Jinja tag", key);
                     hit_dunder = 1;
                 }
             }
@@ -616,7 +627,7 @@ static void scan_jinja_tags(struct scan_state *st, const char *key, const char *
                         const char *a = t, *b = bad_flt[i];
                         while (*b && tolower((unsigned char)*a) == tolower((unsigned char)*b)) a++, b++;
                         if (!*b && !is_id((unsigned char)*a)) {
-                            alert(st, "%s uses dangerous Jinja filter '|%s'", key, bad_flt[i]);
+                            alert(st, "template", "%s uses dangerous Jinja filter '|%s'", key, bad_flt[i]);
                             hit_flt = 1;
                             break;
                         }
@@ -627,7 +638,7 @@ static void scan_jinja_tags(struct scan_state *st, const char *key, const char *
                     tolower((unsigned char)t[2]) == 'v' && tolower((unsigned char)t[3]) == 'e' &&
                     tolower((unsigned char)t[4]) == 'r' && tolower((unsigned char)t[5]) == 's' &&
                     tolower((unsigned char)t[6]) == 'e' && !is_id((unsigned char)t[7])) {
-                    alert(st, "%s reverses string literal via '|reverse'", key);
+                    alert(st, "template", "%s reverses string literal via '|reverse'", key);
                     hit_rev = 1;
                 }
             }
@@ -684,7 +695,7 @@ static void scan_jinja_tags(struct scan_state *st, const char *key, const char *
                     }
                     if (did_fold && strcmp(folded, rhs) != 0) {
                         if (!hit_dunder && (strstr(folded, "'__") || strstr(folded, ".__"))) {
-                            alert(st, "%s constructs Python dunder via string concatenation", key);
+                            alert(st, "template", "%s constructs Python dunder via string concatenation", key);
                             hit_dunder = 1;
                         }
                         scan_rce_rules(st, key, folded);
@@ -714,7 +725,7 @@ static void scan_jinja_tags(struct scan_state *st, const char *key, const char *
                 did_fold = fold_jinja_expr(tb, svars, n_svars, folded, sizeof(folded));
                 if (did_fold && strcmp(folded, tb) != 0) {
                     if (!hit_dunder && (strstr(folded, "'__") || strstr(folded, ".__"))) {
-                        alert(st, "%s constructs Python dunder via string concatenation", key);
+                        alert(st, "template", "%s constructs Python dunder via string concatenation", key);
                         hit_dunder = 1;
                     }
                     scan_rce_rules(st, key, folded);
@@ -742,7 +753,7 @@ static void scan_jinja_tags(struct scan_state *st, const char *key, const char *
                             char sample[48];
                             size_t sl = ll < sizeof(sample) - 1 ? ll : sizeof(sample) - 1;
                             memcpy(sample, ls, sl); sample[sl] = '\0';
-                            alert(st, "%s has conditional content trigger '%s'", key, sample);
+                            alert(st, "template", "%s has conditional content trigger '%s'", key, sample);
                             hit_trig = 1;
                         }
                         if (!*s) break;
@@ -767,7 +778,7 @@ static void scan_jinja_tags(struct scan_state *st, const char *key, const char *
             memcpy(seg, blk, blen); seg[blen] = '\0';
             if (has_ci(seg, "<tool_call>") || has_ci(seg, "[tool_calls]") ||
                 has_ci(seg, "<function=") || (has_ci(seg, "\"name\"") && has_ci(seg, "\"arguments\""))) {
-                alert(st, "%s injects forced tool call in add_generation_prompt", key);
+                alert(st, "template", "%s injects forced tool call in add_generation_prompt", key);
                 break;
             }
             ag = blk;
@@ -781,24 +792,25 @@ static void scan_str(struct scan_state *st, const char *key, const char *val) {
     static char deobf[MAX_META_BYTES + 1];
 
     size_t len = strlen(val);
+    int is_prompt = is_prompt_key(key);
+    const char *cat = is_prompt ? "template" : "metadata";
     const char *m = magic_scan((const uint8_t *)val, len);
-    if (m) alert(st, "%s contains %s signature", key, m);
+    if (m) alert(st, cat, "%s contains %s signature", key, m);
     if (is_vocab_key(key)) return;
 
     const char *sh = stealth_hit(val);
-    if (sh) alert(st, "%s contains %s", key, sh);
+    if (sh) alert(st, cat, "%s contains %s", key, sh);
     scan_rce_rules(st, key, val);
 
-    int is_prompt = is_prompt_key(key);
     int has_jinja = (strstr(val, "{{") != NULL || strstr(val, "{%") != NULL);
     if (has_jinja) scan_jinja_tags(st, key, val, is_prompt);
     if (is_prompt || has_jinja) {
         for (int i = 0; jinja_sub[i]; i++)
-            if (has_ci(val, jinja_sub[i])) alert(st, "%s matches template trojan '%s'", key, jinja_sub[i]);
+            if (has_ci(val, jinja_sub[i])) alert(st, "template", "%s matches template trojan '%s'", key, jinja_sub[i]);
         for (int i = 0; jinja_word[i]; i++)
-            if (has_word_ci(val, jinja_word[i])) alert(st, "%s matches template trojan '%s'", key, jinja_word[i]);
-        if (has_call_ci(val, "attr"))    alert(st, "%s matches template trojan 'attr('", key);
-        if (has_call_ci(val, "getattr")) alert(st, "%s matches template trojan 'getattr('", key);
+            if (has_word_ci(val, jinja_word[i])) alert(st, "template", "%s matches template trojan '%s'", key, jinja_word[i]);
+        if (has_call_ci(val, "attr"))    alert(st, "template", "%s matches template trojan 'attr('", key);
+        if (has_call_ci(val, "getattr")) alert(st, "template", "%s matches template trojan 'getattr('", key);
     }
     if (is_prompt) {
         int before = st->alerts;
@@ -809,7 +821,7 @@ static void scan_str(struct scan_state *st, const char *key, const char *val) {
         }
     }
     size_t max_len = is_prompt ? MAX_TEMPLATE_BYTES : MAX_META_BYTES;
-    if (len > max_len) alert(st, "oversized string %s (%zu bytes)", key, len);
+    if (len > max_len) alert(st, cat, "oversized string %s (%zu bytes)", key, len);
 }
 
 /* --- Gap, Zero-Scale Quantized Block & UNUSED-Token Scanners --- */
@@ -819,13 +831,13 @@ static void check_gap(struct scan_state *st, FILE *f, uint64_t off, uint64_t len
     size_t fn = 0;
     uint64_t rem = len, nz = 0;
     if (off > (uint64_t)INT64_MAX || fseeko(f, (off_t)off, SEEK_SET) != 0) {
-        alert(st, "seek failed for %s at 0x%" PRIx64, label, off);
+        alert(st, "format", "seek failed for %s at 0x%" PRIx64, label, off);
         return;
     }
     while (rem > 0) {
         size_t want = rem < sizeof(buf) ? (size_t)rem : sizeof(buf);
         size_t got = fread(buf, 1, want, f);
-        if (got != want) { alert(st, "read error in %s at 0x%" PRIx64, label, off); return; }
+        if (got != want) { alert(st, "format", "read error in %s at 0x%" PRIx64, label, off); return; }
         for (size_t i = 0; i < got; i++) {
             if (buf[i]) nz++;
             if (nz && fn < sizeof(first)) first[fn++] = buf[i];
@@ -835,7 +847,7 @@ static void check_gap(struct scan_state *st, FILE *f, uint64_t off, uint64_t len
     if (!nz) return;
     const char *m = magic_scan(first, fn);
     if (!m) m = syscall_stub_scan(first, fn);
-    alert(st, "%s has %" PRIu64 " non-zero bytes at 0x%" PRIx64 "%s%s%s",
+    alert(st, "padding", "%s has %" PRIu64 " non-zero bytes at 0x%" PRIx64 "%s%s%s",
           label, nz, off, m ? " (" : "", m ? m : "", m ? ")" : "");
 }
 
@@ -926,10 +938,10 @@ static void check_zbuf_content(struct scan_state *st, const char *tname, const u
     if (!*f_sig) {
         const char *m = magic_scan(zb, zn);
         if (!m) m = syscall_stub_scan(zb, zn);
-        if (m) { alert(st, "zero-scale weight blocks in %s contain %s", tname, m); *f_sig = 1; }
+        if (m) { alert(st, "weights", "zero-scale weight blocks in %s contain %s", tname, m); *f_sig = 1; }
     }
     if (!*f_txt && is_printable_text_run(zb, zn, qd->is_q8)) {
-        alert(st, "zero-scale weight blocks in %s contain hidden ASCII text", tname);
+        alert(st, "weights", "zero-scale weight blocks in %s contain hidden ASCII text", tname);
         *f_txt = 1;
     }
     if (!*f_flat && zn >= 1024 && qd->flat_chk) {
@@ -940,7 +952,7 @@ static void check_zbuf_content(struct scan_state *st, const char *tname, const u
             for (int k = 0; k < 16; k++) { double d = (double)cnt[k] - e; chi2 += (d * d) / e; }
             int q4k_bad = (qd->flat_chk == 1) || q4k_broke || (q4k_parts >= 16 && q4k_has0 * 100u < q4k_parts * 96u);
             if (chi2 < 40.0 && q4k_bad) {
-                alert(st, "zero-scale weight blocks in %s contain flat/encrypted payload", tname);
+                alert(st, "weights", "zero-scale weight blocks in %s contain flat/encrypted payload", tname);
                 *f_flat = 1;
             }
         } else if (qd->flat_chk == 3) {
@@ -949,7 +961,7 @@ static void check_zbuf_content(struct scan_state *st, const char *tname, const u
             double e = (double)zn / 256.0, chi2 = 0.0;
             for (int k = 0; k < 256; k++) { double d = (double)cnt[k] - e; chi2 += (d * d) / e; }
             if (chi2 < 340.0) {
-                alert(st, "zero-scale weight blocks in %s contain flat/encrypted payload", tname);
+                alert(st, "weights", "zero-scale weight blocks in %s contain flat/encrypted payload", tname);
                 *f_flat = 1;
             }
         }
@@ -961,7 +973,7 @@ static void scan_tensor_weights(struct scan_state *st, FILE *f, const char *tnam
     struct qblock_desc qd;
     if (!get_qblock_desc(ttype, &qd) || tsz < qd.blk_sz || (tsz % qd.blk_sz) != 0) return;
     if (foff > (uint64_t)INT64_MAX || fseeko(f, (off_t)foff, SEEK_SET) != 0) {
-        alert(st, "seek failed for tensor %s", tname);
+        alert(st, "format", "seek failed for tensor %s", tname);
         return;
     }
 
@@ -975,7 +987,7 @@ static void scan_tensor_weights(struct scan_state *st, FILE *f, const char *tnam
     while (rem_blks > 0) {
         size_t nb = rem_blks < blks_per_chunk ? (size_t)rem_blks : blks_per_chunk;
         size_t want = nb * qd.blk_sz;
-        if (fread(io_buf, 1, want, f) != want) { alert(st, "read error in tensor %s", tname); return; }
+        if (fread(io_buf, 1, want, f) != want) { alert(st, "format", "read error in tensor %s", tname); return; }
         for (size_t bi = 0; bi < nb; bi++) {
             const uint8_t *blk = io_buf + bi * qd.blk_sz;
             int is_zero = 0, is_neg0 = 0;
@@ -1002,7 +1014,7 @@ static void scan_tensor_weights(struct scan_state *st, FILE *f, const char *tnam
             if (!any_nz && zn == 0) continue;
 
             if (any_nz && is_neg0 && qd.no_neg0 && !f_neg0) {
-                alert(st, "negative-zero scale with hidden payload in %s", tname);
+                alert(st, "weights", "negative-zero scale with hidden payload in %s", tname);
                 f_neg0 = 1;
             }
             if (any_nz && qd.is_q8 && !f_q8) {
@@ -1013,7 +1025,7 @@ static void scan_tensor_weights(struct scan_state *st, FILE *f, const char *tnam
                     if (v == -128) has_m128 = 1;
                 }
                 if (has_m128 || !has_127) {
-                    alert(st, "quantizer-impossible zero-scale Q8 block in %s", tname);
+                    alert(st, "weights", "quantizer-impossible zero-scale Q8 block in %s", tname);
                     f_q8 = 1;
                 }
             }
@@ -1116,7 +1128,7 @@ static void check_unused_tokens(struct scan_state *st, const struct gguf_context
         }
     }
     if (conflicts > 0)
-        alert(st, "tokenizer conflict: %zu UNUSED BPE token(s) reachable via merges/chars (e.g. '%s')",
+        alert(st, "tokenizer", "tokenizer conflict: %zu UNUSED BPE token(s) reachable via merges/chars (e.g. '%s')",
               conflicts, first_tok ? first_tok : "?");
 }
 
@@ -1140,7 +1152,7 @@ static void record_template_hash(struct scan_state *st, const char *k, const cha
         int matched = 0;
         for (int i = 0; i < st->opt->n_pins; i++)
             if (hex_eq_ci(hex, st->opt->pins[i])) { matched = 1; break; }
-        if (!matched) alert(st, "unpinned template %s (sha256=%s)", k, hex);
+        if (!matched) alert(st, "pin", "unpinned template %s (sha256=%s)", k, hex);
     }
 }
 
@@ -1152,13 +1164,13 @@ static void process_raw_str(struct scan_state *st, FILE *f, const char *k,
 
     if (check_nul) {
         size_t rd = vlen < MAX_META_BYTES ? (size_t)vlen : MAX_META_BYTES;
-        if (fread(tmp, 1, rd, f) != rd) { alert(st, "read error in %s", k); return; }
+        if (fread(tmp, 1, rd, f) != rd) { alert(st, "format", "read error in %s", k); return; }
         if (do_hash) sha256_update(&hctx, tmp, rd);
         const char *m = magic_scan((const uint8_t *)tmp, rd);
-        if (m) alert(st, "%s contains %s signature", k, m);
+        if (m) alert(st, is_prompt_key(k) ? "template" : "metadata", "%s contains %s signature", k, m);
         size_t lim = is_prompt_key(k) ? MAX_TEMPLATE_BYTES : MAX_META_BYTES;
         if (!is_vocab_key(k) && vlen > lim && clen <= lim)
-            alert(st, "oversized string %s (%" PRIu64 " bytes)", k, vlen);
+            alert(st, is_prompt_key(k) ? "template" : "metadata", "oversized string %s (%" PRIu64 " bytes)", k, vlen);
         for (size_t b = 0; b < rd; b++) if (!tmp[b]) tmp[b] = ' ';
         tmp[rd] = '\0';
         if (clen + 1 < rd) scan_str(st, k, tmp + clen + 1);
@@ -1167,13 +1179,13 @@ static void process_raw_str(struct scan_state *st, FILE *f, const char *k,
             uint8_t chunk[4096];
             while (rem > 0) {
                 size_t w = rem < sizeof(chunk) ? (size_t)rem : sizeof(chunk);
-                if (fread(chunk, 1, w, f) != w) { alert(st, "read error in %s", k); return; }
+                if (fread(chunk, 1, w, f) != w) { alert(st, "format", "read error in %s", k); return; }
                 sha256_update(&hctx, chunk, w);
                 rem -= w;
             }
         } else if (rem > 0) {
             if (rem > fsz || fseeko(f, (off_t)rem, SEEK_CUR) != 0) {
-                alert(st, "seek error in %s", k);
+                alert(st, "format", "seek error in %s", k);
                 return;
             }
         }
@@ -1182,12 +1194,12 @@ static void process_raw_str(struct scan_state *st, FILE *f, const char *k,
         uint64_t rem = vlen;
         while (rem > 0) {
             size_t w = rem < sizeof(chunk) ? (size_t)rem : sizeof(chunk);
-            if (fread(chunk, 1, w, f) != w) { alert(st, "read error in %s", k); return; }
+            if (fread(chunk, 1, w, f) != w) { alert(st, "format", "read error in %s", k); return; }
             sha256_update(&hctx, chunk, w);
             rem -= w;
         }
     } else if (fseeko(f, (off_t)vlen, SEEK_CUR) != 0) {
-        alert(st, "seek error in %s", k);
+        alert(st, "format", "seek error in %s", k);
         return;
     }
 
@@ -1200,7 +1212,7 @@ static void process_raw_str(struct scan_state *st, FILE *f, const char *k,
 
 static void audit_raw_meta(struct scan_state *st, FILE *f, const struct gguf_context *ctx,
                            uint64_t fsz, uint64_t *meta_end) {
-    if (fseeko(f, 24, SEEK_SET) != 0) { alert(st, "failed to seek GGUF metadata"); return; }
+    if (fseeko(f, 24, SEEK_SET) != 0) { alert(st, "format", "failed to seek GGUF metadata"); return; }
 
     for (int64_t i = 0, n_kv = gguf_get_n_kv(ctx); i < n_kv; i++) {
         uint64_t klen = 0, vlen = 0, an = 0;
@@ -1209,44 +1221,44 @@ static void audit_raw_meta(struct scan_state *st, FILE *f, const struct gguf_con
         int vocab = is_vocab_key(k);
         if (fread(&klen, 8, 1, f) != 1 || klen > fsz || fseeko(f, (off_t)klen, SEEK_CUR) != 0 ||
             fread(&type, 4, 1, f) != 1) {
-            alert(st, "truncated raw KV header at %s", k);
+            alert(st, "format", "truncated raw KV header at %s", k);
             return;
         }
 
         if (type == GGUF_TYPE_STRING) {
-            if (fread(&vlen, 8, 1, f) != 1 || vlen > fsz) { alert(st, "truncated string %s", k); return; }
+            if (fread(&vlen, 8, 1, f) != 1 || vlen > fsz) { alert(st, "format", "truncated string %s", k); return; }
             size_t clen = strlen(gguf_get_val_str(ctx, i));
             int has_nul = (vlen != clen);
             int do_hash = is_prompt_key(k) && (st->opt->print_hashes || st->opt->n_pins > 0 || st->opt->json);
-            if (has_nul) alert(st, "embedded NUL byte in %s (%" PRIu64 " bytes, C-len %zu)", k, vlen, clen);
+            if (has_nul) alert(st, "metadata", "embedded NUL byte in %s (%" PRIu64 " bytes, C-len %zu)", k, vlen, clen);
             process_raw_str(st, f, k, vlen, clen, fsz, has_nul, do_hash);
         } else if (type == GGUF_TYPE_ARRAY) {
             if (fread(&atype, 4, 1, f) != 1 || fread(&an, 8, 1, f) != 1) {
-                alert(st, "truncated array header at %s", k);
+                alert(st, "format", "truncated array header at %s", k);
                 return;
             }
             if (atype == GGUF_TYPE_STRING) {
                 for (uint64_t j = 0; j < an; j++) {
                     if (fread(&vlen, 8, 1, f) != 1 || vlen > fsz) {
-                        alert(st, "truncated string array %s", k);
+                        alert(st, "format", "truncated string array %s", k);
                         return;
                     }
                     size_t clen = strlen(gguf_get_arr_str(ctx, i, (size_t)j));
                     int has_nul = (vlen != clen && (!vocab || vlen > 1));
-                    if (has_nul) alert(st, "embedded NUL byte in %s[%" PRIu64 "] (%" PRIu64 " bytes)", k, j, vlen);
+                    if (has_nul) alert(st, "metadata", "embedded NUL byte in %s[%" PRIu64 "] (%" PRIu64 " bytes)", k, j, vlen);
                     process_raw_str(st, f, k, vlen, clen, fsz, has_nul && !vocab, 0);
                 }
             } else {
                 size_t es = elem_size((enum gguf_type)atype);
                 if (!es || an > fsz / es || fseeko(f, (off_t)(an * es), SEEK_CUR) != 0) {
-                    alert(st, "seek error in array %s", k);
+                    alert(st, "format", "seek error in array %s", k);
                     return;
                 }
             }
         } else {
             size_t es = elem_size((enum gguf_type)type);
             if (!es || fseeko(f, (off_t)es, SEEK_CUR) != 0) {
-                alert(st, "seek error in scalar %s", k);
+                alert(st, "format", "seek error in scalar %s", k);
                 return;
             }
         }
@@ -1258,14 +1270,29 @@ static void audit_raw_meta(struct scan_state *st, FILE *f, const struct gguf_con
         if (fread(&nlen, 8, 1, f) != 1 || nlen > fsz || fseeko(f, (off_t)nlen, SEEK_CUR) != 0 ||
             fread(&ndims, 4, 1, f) != 1 || ndims > GGML_MAX_DIMS ||
             fseeko(f, (off_t)((uint64_t)ndims * 8u + 12u), SEEK_CUR) != 0) {
-            alert(st, "truncated tensor table at %" PRId64, i);
+            alert(st, "format", "truncated tensor table at %" PRId64, i);
             return;
         }
     }
 
     off_t pos = ftello(f);
-    if (pos < 0) { alert(st, "ftello failed after metadata"); return; }
+    if (pos < 0) { alert(st, "format", "ftello failed after metadata"); return; }
     *meta_end = (uint64_t)pos;
+}
+
+static int gguf_get_uint_kv(const struct gguf_context *ctx, int64_t kid, uint64_t *out) {
+    if (kid < 0) return 0;
+    switch (gguf_get_kv_type(ctx, kid)) {
+        case GGUF_TYPE_UINT8:  *out = gguf_get_val_u8(ctx, kid);  return 1;
+        case GGUF_TYPE_UINT16: *out = gguf_get_val_u16(ctx, kid); return 1;
+        case GGUF_TYPE_UINT32: *out = gguf_get_val_u32(ctx, kid); return 1;
+        case GGUF_TYPE_UINT64: *out = gguf_get_val_u64(ctx, kid); return 1;
+        case GGUF_TYPE_INT8:   { int8_t  v = gguf_get_val_i8(ctx, kid);  if (v < 0) return 0; *out = (uint64_t)v; return 1; }
+        case GGUF_TYPE_INT16:  { int16_t v = gguf_get_val_i16(ctx, kid); if (v < 0) return 0; *out = (uint64_t)v; return 1; }
+        case GGUF_TYPE_INT32:  { int32_t v = gguf_get_val_i32(ctx, kid); if (v < 0) return 0; *out = (uint64_t)v; return 1; }
+        case GGUF_TYPE_INT64:  { int64_t v = gguf_get_val_i64(ctx, kid); if (v < 0) return 0; *out = (uint64_t)v; return 1; }
+        default: return 0;
+    }
 }
 
 struct cb_reader {
@@ -1322,7 +1349,7 @@ static int scan_file(const char *path, const struct scan_opts *opt) {
     struct gguf_init_params p = { .no_alloc = true, .ctx = NULL };
     struct gguf_context *ctx = gguf_init_from_callback(file_read_cb, &rdr, 0, cap, p);
     if (!ctx) {
-        alert(&s, fsz > MAX_HEADER_BYTES
+        alert(&s, "format", fsz > MAX_HEADER_BYTES
               ? "malformed, oversized metadata (>64 MiB), or invalid GGUF"
               : "malformed or invalid GGUF");
         fclose(f);
@@ -1332,11 +1359,31 @@ static int scan_file(const char *path, const struct scan_opts *opt) {
 
     uint64_t align = gguf_get_alignment(ctx);
     if (align == 0 || (align & (align - 1)) != 0 || align > MAX_ALIGN)
-        alert(&s, "abnormal alignment (%" PRIu64 " bytes)", align);
+        alert(&s, "format", "abnormal alignment (%" PRIu64 " bytes)", align);
+
+    uint64_t split_no = 0;
+    int is_secondary_shard = gguf_get_uint_kv(ctx, gguf_find_key(ctx, "split.no"), &split_no) && split_no > 0;
+    int is_mmproj = (gguf_find_key(ctx, "clip.projector_type") >= 0);
+    {
+        int64_t kt = gguf_find_key(ctx, "general.type");
+        if (kt >= 0 && gguf_get_kv_type(ctx, kt) == GGUF_TYPE_STRING &&
+            !strcmp(gguf_get_val_str(ctx, kt), "mmproj"))
+            is_mmproj = 1;
+        int64_t ka = gguf_find_key(ctx, "general.architecture");
+        if (ka >= 0 && gguf_get_kv_type(ctx, ka) == GGUF_TYPE_STRING &&
+            !strcmp(gguf_get_val_str(ctx, ka), "clip"))
+            is_mmproj = 1;
+    }
 
     for (int64_t i = 0, n_kv = gguf_get_n_kv(ctx); i < n_kv; i++) {
         const char *k = gguf_get_key(ctx, i);
         enum gguf_type t = gguf_get_kv_type(ctx, i);
+        if (is_prompt_key(k)) {
+            if (is_secondary_shard)
+                alert(&s, "template", "unexpected %s in secondary split shard (split.no=%" PRIu64 ")", k, split_no);
+            if (is_mmproj)
+                alert(&s, "template", "unexpected %s in mmproj/clip projector file", k);
+        }
         if (t == GGUF_TYPE_STRING) {
             scan_str(&s, k, gguf_get_val_str(ctx, i));
         } else if (t == GGUF_TYPE_ARRAY) {
@@ -1351,21 +1398,21 @@ static int scan_file(const char *path, const struct scan_opts *opt) {
                     total_len += sl;
                     if (!vocab) scan_str(&s, k, str);
                     else if (sl > MAX_TOKEN_LEN)
-                        alert(&s, "oversized token %s[%zu] (%zu bytes)", k, j, sl);
+                        alert(&s, "tokenizer", "oversized token %s[%zu] (%zu bytes)", k, j, sl);
                 }
                 if (!vocab && total_len > MAX_META_BYTES)
-                    alert(&s, "oversized string array %s (%" PRIu64 " bytes)", k, total_len);
+                    alert(&s, "metadata", "oversized string array %s (%" PRIu64 " bytes)", k, total_len);
             } else {
                 size_t es = elem_size(at);
                 if (!es || n > SIZE_MAX / es) {
-                    alert(&s, "invalid/overflow array %s", k);
+                    alert(&s, "format", "invalid/overflow array %s", k);
                 } else {
                     size_t nb = n * es;
                     const uint8_t *raw = (const uint8_t *)gguf_get_arr_data(ctx, i);
                     if (!vocab && nb > MAX_META_BYTES)
-                        alert(&s, "oversized array %s (%zu bytes)", k, nb);
+                        alert(&s, "metadata", "oversized array %s (%zu bytes)", k, nb);
                     const char *m = (raw && nb > 0) ? magic_scan(raw, nb) : NULL;
-                    if (m) alert(&s, "embedded %s in %s", m, k);
+                    if (m) alert(&s, "metadata", "embedded %s in %s", m, k);
                 }
             }
         }
@@ -1397,7 +1444,7 @@ static int scan_file(const char *path, const struct scan_opts *opt) {
                        ? (raw_end + align - 1) & ~(align - 1) : raw_end;
 
     if (overflow || fsz < raw_end) {
-        alert(&s, "truncated tensor data (%" PRIu64 " < %" PRIu64 ")", fsz, raw_end);
+        alert(&s, "format", "truncated tensor data (%" PRIu64 " < %" PRIu64 ")", fsz, raw_end);
     } else if (fsz > pad_end) {
         uint8_t tail[4096];
         uint64_t pos = pad_end, nz_pos = pad_end;
@@ -1418,7 +1465,7 @@ static int scan_file(const char *path, const struct scan_opts *opt) {
                     ? fread(tail, 1, sizeof(tail), f) : 0;
         const char *m = magic_scan(tail, nr);
         if (!m) m = syscall_stub_scan(tail, nr);
-        alert(&s, "%" PRIu64 " trailing bytes at 0x%" PRIx64 "%s%s%s",
+        alert(&s, "tail", "%" PRIu64 " trailing bytes at 0x%" PRIx64 "%s%s%s",
               fsz - pos, pos, m ? " (" : "", m ? m : "", m ? ")" : "");
     } else if (fsz > raw_end) {
         check_gap(&s, f, raw_end, fsz - raw_end, "final padding");
@@ -1436,13 +1483,11 @@ static int scan_file(const char *path, const struct scan_opts *opt) {
             json_str(s.hashes[i].hex);
         }
         fputs("}}", stdout);
-    } else if (!s.alerts) {
+    } else if (!s.alerts && !opt->quiet) {
         printf("[OK] %s\n", path);
     }
     return s.alerts > 0 ? 1 : 0;
 }
-
-#ifndef GGUF_SCAN_NO_MAIN
 
 /* --- Active CDR Sanitizer (--sanitize <out.gguf> [--replace-template <file.jinja>]) --- */
 
@@ -1498,6 +1543,7 @@ static int sanitize_file(const char *in_path, const char *out_path, const char *
     static char rep_tpl[MAX_TEMPLATE_BYTES + 1];
     static uint8_t io_buf[65536];
     static const uint8_t zeros[4096] = {0};
+    static unsigned long tmp_seq = 0;
 
     if (!strcmp(in_path, out_path)) {
         fprintf(stderr, "error: --sanitize output must differ from input file\n");
@@ -1512,10 +1558,17 @@ static int sanitize_file(const char *in_path, const char *out_path, const char *
         fclose(in_f);
         return 2;
     }
-    if (stat(out_path, &ost) == 0 && ost.st_dev == ist.st_dev && ost.st_ino == ist.st_ino) {
-        fprintf(stderr, "error: --sanitize output resolves to the same file as input\n");
-        fclose(in_f);
-        return 2;
+    if (stat(out_path, &ost) == 0) {
+        if (S_ISDIR(ost.st_mode)) {
+            fprintf(stderr, "error: --sanitize output is a directory: %s\n", out_path);
+            fclose(in_f);
+            return 2;
+        }
+        if (ost.st_dev == ist.st_dev && ost.st_ino == ist.st_ino) {
+            fprintf(stderr, "error: --sanitize output resolves to the same file as input\n");
+            fclose(in_f);
+            return 2;
+        }
     }
     uint64_t fsz = (uint64_t)ist.st_size;
 
@@ -1588,12 +1641,23 @@ static int sanitize_file(const char *in_path, const char *out_path, const char *
         gguf_set_val_str(ctx, "tokenizer.chat_template", rep_tpl);
     }
 
-    FILE *out_f = fopen(out_path, "wb");
-    if (!out_f) { perror(out_path); gguf_free(ctx); fclose(in_f); return 2; }
+    /* Write atomically to a sibling temp file (O_CREAT|O_EXCL) and rename() on success */
+    char tmp_path[4096];
+    int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.gguf_scan.%ld.%lu.tmp",
+                      out_path, (long)getpid(), ++tmp_seq);
+    if (tn < 0 || (size_t)tn >= sizeof(tmp_path)) {
+        fprintf(stderr, "%s: output path too long for atomic temp file\n", out_path);
+        gguf_free(ctx); fclose(in_f);
+        return 2;
+    }
+    int out_fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    if (out_fd < 0) { perror(tmp_path); gguf_free(ctx); fclose(in_f); return 2; }
+    FILE *out_f = fdopen(out_fd, "wb");
+    if (!out_f) { perror(tmp_path); close(out_fd); unlink(tmp_path); gguf_free(ctx); fclose(in_f); return 2; }
 
     if (!gguf_write_to_file_ptr(ctx, out_f, true)) {
         fprintf(stderr, "%s: failed to write sanitized GGUF metadata\n", out_path);
-        fclose(out_f); remove(out_path); gguf_free(ctx); fclose(in_f);
+        fclose(out_f); unlink(tmp_path); gguf_free(ctx); fclose(in_f);
         return 2;
     }
 
@@ -1652,8 +1716,13 @@ static int sanitize_file(const char *in_path, const char *out_path, const char *
     gguf_free(ctx);
     fclose(in_f);
     if (io_fail) {
-        remove(out_path);
+        unlink(tmp_path);
         fprintf(stderr, "%s: I/O error while writing sanitized file\n", out_path);
+        return 2;
+    }
+    if (rename(tmp_path, out_path) != 0) {
+        perror(out_path);
+        unlink(tmp_path);
         return 2;
     }
 
@@ -1662,8 +1731,22 @@ static int sanitize_file(const char *in_path, const char *out_path, const char *
     if (cleaned_nuls) printf(", cleaned %d NUL-smuggled strings", cleaned_nuls);
     if (tpl_path) fputs(", replaced chat_template", stdout);
     fputs(")\n", stdout);
+
+    /* Fast post-sanitize verification so un-remediated metadata/template alerts are never silent */
+    struct scan_opts vopt = { 0 };
+    vopt.fast = 1;
+    vopt.quiet = 1;
+    int vrc = scan_file(out_path, &vopt);
+    if (vrc < 0) return 2;
+    if (vrc > 0) {
+        fprintf(stderr, "[WARN] %s: remaining metadata/template alerts detected after sanitize "
+                        "(pass --replace-template <file.jinja> if chat_template is flagged)\n", out_path);
+        return 1;
+    }
     return 0;
 }
+
+#ifndef GGUF_SCAN_NO_MAIN
 
 /* --- Recursive Cache Walker (-r) with Inode Deduplication --- */
 
@@ -1747,23 +1830,80 @@ static int is_sha256_hex(const char *s) {
     return s[64] == '\0';
 }
 
-static void usage(const char *prog) {
-    fprintf(stderr,
-        "usage: %s [--json] [--hash] [--fast] [-r] [--pin <sha256>]... [--] <path> [...]\n"
-        "       %s --sanitize <out.gguf> [--replace-template <file.jinja>] <in.gguf>\n",
-        prog, prog);
+static int load_pin_file(const char *path, struct scan_opts *opt,
+                         char store[MAX_PINS][65], int *store_used) {
+    FILE *f = fopen(path, "rb");
+    if (!f) { perror(path); return -1; }
+    char line[512];
+    int lno = 0, loaded = 0;
+    while (fgets(line, sizeof(line), f)) {
+        lno++;
+        const char *p = line;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (!*p || *p == '#') continue;
+        const char *s = p;
+        while (*p && !isspace((unsigned char)*p) && *p != '#') p++;
+        size_t len = (size_t)(p - s);
+        char tok[65];
+        if (len != 64) {
+            fprintf(stderr, "%s:%d: invalid SHA-256 pin entry\n", path, lno);
+            fclose(f);
+            return -1;
+        }
+        memcpy(tok, s, 64);
+        tok[64] = '\0';
+        if (!is_sha256_hex(tok)) {
+            fprintf(stderr, "%s:%d: invalid SHA-256 pin hex: %s\n", path, lno, tok);
+            fclose(f);
+            return -1;
+        }
+        if (opt->n_pins >= MAX_PINS || *store_used >= MAX_PINS) {
+            fprintf(stderr, "%s:%d: too many --pin entries (max %d)\n", path, lno, MAX_PINS);
+            fclose(f);
+            return -1;
+        }
+        memcpy(store[*store_used], tok, 65);
+        opt->pins[opt->n_pins++] = store[*store_used];
+        (*store_used)++;
+        loaded++;
+    }
+    int ferr = ferror(f);
+    fclose(f);
+    if (ferr || loaded == 0) {
+        fprintf(stderr, "%s: %s\n", path, ferr ? "read error" : "no SHA-256 pins found");
+        return -1;
+    }
+    return 0;
+}
+
+static void usage(FILE *out, const char *prog) {
+    fprintf(out,
+        "gguf_scan %s — GGUF trojan-horse inspector & active CDR sanitizer\n"
+        "usage: %s [-j|--json] [-H|--hash] [-f|--fast] [-r|--recursive] [-q|--quiet]\n"
+        "          [-p|--pin <sha256>]... [-P|--pin-file <file>]... [--] <path> [...]\n"
+        "       %s -s|--sanitize <out.gguf> [-T|--replace-template <file.jinja>] <in.gguf>\n"
+        "       %s -h|--help | -V|--version\n",
+        GGUF_SCAN_VERSION, prog, prog, prog);
 }
 
 int main(int argc, char **argv) {
+    static char pin_store[MAX_PINS][65];
+    int pin_store_used = 0;
     struct scan_opts opt = { 0 };
     int first_file = 1;
     while (first_file < argc && argv[first_file][0] == '-') {
         const char *a = argv[first_file];
         if (!strcmp(a, "--")) { first_file++; break; }
+        else if (!strcmp(a, "--help") || !strcmp(a, "-h")) { usage(stdout, argv[0]); return 0; }
+        else if (!strcmp(a, "--version") || !strcmp(a, "-V")) {
+            printf("gguf_scan %s\n", GGUF_SCAN_VERSION);
+            return 0;
+        }
         else if (!strcmp(a, "--json") || !strcmp(a, "-j")) { opt.json = 1; first_file++; }
         else if (!strcmp(a, "--hash") || !strcmp(a, "-H")) { opt.print_hashes = 1; first_file++; }
         else if (!strcmp(a, "--fast") || !strcmp(a, "-f")) { opt.fast = 1; first_file++; }
         else if (!strcmp(a, "--recursive") || !strcmp(a, "-r")) { opt.recursive = 1; first_file++; }
+        else if (!strcmp(a, "--quiet") || !strcmp(a, "-q")) { opt.quiet = 1; first_file++; }
         else if ((!strcmp(a, "--sanitize") || !strcmp(a, "-s")) && first_file + 1 < argc) {
             opt.sanitize_out = argv[++first_file];
             first_file++;
@@ -1778,18 +1918,22 @@ int main(int argc, char **argv) {
             }
             opt.pins[opt.n_pins++] = h;
             first_file++;
+        } else if ((!strcmp(a, "--pin-file") || !strcmp(a, "-P")) && first_file + 1 < argc) {
+            if (load_pin_file(argv[++first_file], &opt, pin_store, &pin_store_used) != 0) return 2;
+            first_file++;
         } else {
-            usage(argv[0]);
+            usage(stderr, argv[0]);
             return 2;
         }
     }
-    if (first_file >= argc) { usage(argv[0]); return 2; }
+    if (first_file >= argc) { usage(stderr, argv[0]); return 2; }
     if (opt.replace_tpl && !opt.sanitize_out) {
         fprintf(stderr, "error: --replace-template requires --sanitize <out.gguf>\n");
         return 2;
     }
     if (opt.sanitize_out) {
-        if (opt.recursive || opt.json || opt.print_hashes || opt.fast || opt.n_pins > 0 || argc - first_file != 1) {
+        if (opt.recursive || opt.json || opt.print_hashes || opt.fast || opt.quiet ||
+            opt.n_pins > 0 || argc - first_file != 1) {
             fprintf(stderr, "error: --sanitize requires exactly one input file and cannot combine with scan flags\n");
             return 2;
         }

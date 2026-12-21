@@ -1121,6 +1121,97 @@ int main(int argc, char **argv) {
 
         snprintf(cmd, sizeof(cmd), "'%s' --json --sanitize '%s' '%s' 2>&1", bin, p_clean_out, p_dirty);
         run_cmd("sanitize_rejects_scan_flags", cmd, 2, "cannot combine", NULL, NULL);
+
+        /* 40b. --sanitize without --replace-template warns and returns rc=1 when template alerts remain */
+        char p_partial[512];
+        snprintf(p_partial, sizeof(p_partial), "%s/sanitized_partial.gguf", dir);
+        snprintf(cmd, sizeof(cmd), "'%s' --sanitize '%s' '%s' 2>&1", bin, p_partial, p_dirty);
+        run_cmd("sanitize_warns_remaining_tpl", cmd, 1, "[SANITIZED]", "[WARN]", NULL);
+
+        /* 40c. --sanitize rejects output directory */
+        snprintf(cmd, sizeof(cmd), "'%s' --sanitize '%s' '%s' 2>&1", bin, dir, p_dirty);
+        run_cmd("sanitize_refuses_dir_out", cmd, 2, "is a directory", NULL, NULL);
+    }
+
+    /* 41. --pin-file allowlist (comments, labels, match, mismatch, invalid entry) */
+    {
+        char p_pins[512], p_badpins[512], p_abc[512], cmd[1600];
+        snprintf(p_pins, sizeof(p_pins), "%s/trusted.sha256", dir);
+        snprintf(p_badpins, sizeof(p_badpins), "%s/bad.sha256", dir);
+        snprintf(p_abc, sizeof(p_abc), "%s/hash_abc.gguf", dir);
+
+        FILE *pf = fopen(p_pins, "wb");
+        const char *pins_txt =
+            "# Approved upstream chat templates\n"
+            "\n"
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  empty.jinja\n"
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  # NIST abc\n";
+        if (!pf || fwrite(pins_txt, 1, strlen(pins_txt), pf) != strlen(pins_txt)) { perror("pf"); return 2; }
+        fclose(pf);
+
+        snprintf(cmd, sizeof(cmd), "'%s' --pin-file '%s' '%s' 2>&1", bin, p_pins, p_abc);
+        run_cmd("pin_file_match", cmd, 0, "[OK]", NULL, "[ALERT]");
+
+        snprintf(cmd, sizeof(cmd), "'%s' --pin-file '%s' '%s' 2>&1", bin, p_pins, p_clean);
+        run_cmd("pin_file_mismatch", cmd, 1, "unpinned template", NULL, NULL);
+
+        pf = fopen(p_badpins, "wb");
+        if (!pf || fwrite("not_a_valid_hash  foo\n", 1, 22, pf) != 22) { perror("badpf"); return 2; }
+        fclose(pf);
+        snprintf(cmd, sizeof(cmd), "'%s' --pin-file '%s' '%s' 2>&1", bin, p_badpins, p_abc);
+        run_cmd("pin_file_invalid_entry", cmd, 2, "invalid SHA-256", NULL, NULL);
+    }
+
+    /* 42. Split-shard (split.no > 0) & mmproj/clip unexpected template checks */
+    {
+        snprintf(p, sizeof(p), "%s/split_shard0_clean.gguf", dir);
+        ctx = make_base(&gctx, 0);
+        gguf_set_val_u16(ctx, "split.no", 0);
+        gguf_set_val_u16(ctx, "split.count", 2);
+        save_and_free(ctx, gctx, p);
+        run_case(bin, "split_shard0_template_ok", p, 0, "[OK]", NULL);
+
+        snprintf(p, sizeof(p), "%s/split_shard1_tpl.gguf", dir);
+        ctx = make_base(&gctx, 0);
+        gguf_set_val_u16(ctx, "split.no", 1);
+        gguf_set_val_u16(ctx, "split.count", 2);
+        save_and_free(ctx, gctx, p);
+        run_case(bin, "split_shard1_unexpected_tpl", p, 1, "secondary split shard", "split.no=1");
+
+        snprintf(p, sizeof(p), "%s/mmproj_clean.gguf", dir);
+        ctx = gguf_init_empty();
+        gguf_set_val_str(ctx, "general.type", "mmproj");
+        gguf_set_val_str(ctx, "general.architecture", "clip");
+        gguf_set_val_str(ctx, "clip.projector_type", "mlp");
+        save_and_free(ctx, NULL, p);
+        run_case(bin, "mmproj_clean_ok", p, 0, "[OK]", NULL);
+
+        snprintf(p, sizeof(p), "%s/mmproj_poison_tpl.gguf", dir);
+        ctx = gguf_init_empty();
+        gguf_set_val_str(ctx, "general.type", "mmproj");
+        gguf_set_val_str(ctx, "general.architecture", "clip");
+        gguf_set_val_str(ctx, "tokenizer.chat_template", "{{ messages }}");
+        save_and_free(ctx, NULL, p);
+        run_case(bin, "mmproj_unexpected_template", p, 1, "mmproj/clip projector", NULL);
+    }
+
+    /* 43. CLI polish: --help (rc=0), --version (rc=0), -q/--quiet, and structured JSON categories */
+    {
+        char cmd[1200];
+        snprintf(cmd, sizeof(cmd), "'%s' --help 2>&1", bin);
+        run_cmd("cli_help_exit_zero", cmd, 0, "usage:", "--pin-file", NULL);
+
+        snprintf(cmd, sizeof(cmd), "'%s' --version 2>&1", bin);
+        run_cmd("cli_version_exit_zero", cmd, 0, "gguf_scan ", NULL, NULL);
+
+        snprintf(cmd, sizeof(cmd), "'%s' -q '%s' 2>&1", bin, p_clean);
+        run_cmd("cli_quiet_suppresses_ok", cmd, 0, NULL, NULL, "[OK]");
+
+        snprintf(cmd, sizeof(cmd), "'%s' -q '%s' 2>&1", bin, p_elf);
+        run_cmd("cli_quiet_keeps_alerts", cmd, 1, "[ALERT]", "(ELF)", "[OK]");
+
+        snprintf(cmd, sizeof(cmd), "'%s' --json '%s' 2>/dev/null", bin, p_elf);
+        run_cmd("json_structured_category", cmd, 1, "\"category\":\"tail\"", "\"message\":", NULL);
     }
 
     /* Cleanup temp directory */

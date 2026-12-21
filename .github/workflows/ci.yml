@@ -82,8 +82,10 @@ jobs:
         if: matrix.libfuzzer == '1'
         run: |
           GGML_PREFIX="$PWD/_ggml/ggml-1.3.0/build"
+          mkdir -p _corpus
+          ./tests/fuzz_gguf_scan --write-corpus _corpus
           clang -std=c11 -O1 -g -DFUZZ_LIBFUZZER -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all \
             -Wall -Wextra -Werror -pedantic \
             -I"$GGML_PREFIX/include" tests/fuzz_gguf_scan.c -L"$GGML_PREFIX/lib" \
             -lggml-base -lstdc++ -lm -lpthread -o tests/libfuzz_gguf_scan
-          ./tests/libfuzz_gguf_scan -max_total_time=10 -max_len=8192
+          ./tests/libfuzz_gguf_scan _corpus -max_total_time=10 -max_len=8192
